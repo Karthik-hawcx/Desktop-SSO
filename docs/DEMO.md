@@ -1,0 +1,106 @@
+# Hawcx Desktop Agent — Demo Walkthrough
+
+This guide walks through running the Hawcx Desktop Agent POC end-to-end on a clean Windows 11 22H2+ machine.
+
+## Prerequisites
+
+- Windows 11 22H2 or later
+- Windows Hello configured (PIN, fingerprint, or face). If `UserConsentVerifier` reports `NotConfiguredForUser` the demo cannot proceed. Configure under **Settings → Accounts → Sign-in options**.
+- [Rust toolchain](https://rustup.rs) — `rustc 1.77+` with the `x86_64-pc-windows-msvc` target.
+- [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (provides MSVC linker + Windows 11 SDK).
+- [Node.js 20+](https://nodejs.org/) and npm.
+- Google Chrome (other browsers are out of scope per spec §2).
+- A Hawcx Config ID + Base URL (from your Hawcx Admin Console → Project Settings). Both env vars are required by both the agent and the demo server:
+  ```powershell
+  $env:HAWCX_CONFIG_ID = "..."
+  $env:HAWCX_BASE_URL  = "https://<your-tenant>.hawcx.com/v1"
+  ```
+
+## 1. Build and run the agent
+
+From a PowerShell prompt with the env vars above set:
+
+```powershell
+# One-time: load MSVC env (LIB / INCLUDE / PATH for kernel32.lib etc.)
+. .\scripts\dev-env.ps1
+
+cd agent\src-tauri
+cargo install tauri-cli --version "^2.0" --locked  # one-time
+cd ..
+cargo tauri dev
+```
+
+> Every fresh PowerShell session needs `. .\scripts\dev-env.ps1` once before any `cargo` command, otherwise the linker can't find `kernel32.lib`. Skip this step only if you're running from a "Developer PowerShell for VS 2022" prompt, which sets the env automatically.
+
+You should see:
+- A tray icon appear in the system tray.
+- Hovering shows the tooltip `Hawcx Agent v0.1.0 — Listening on 127.0.0.1:4443`.
+- Right-click → tray menu shows `Hawcx Agent — Running` (disabled) and `Quit`.
+
+Verify the server is healthy from a second terminal:
+
+```powershell
+curl.exe -k https://127.0.0.1:4443/v1/health
+# → {"status":"ready","version":"0.1.0","supported_methods":["authenticate","enroll"]}
+```
+
+`-k` is needed only at this step; the next step makes the cert trusted.
+
+## 2. Trust the agent's self-signed certificate
+
+The agent generates a self-signed cert at first launch and writes it to `%APPDATA%\Hawcx\agent\certs\agent.pem`. Chrome will refuse `https://127.0.0.1:4443` until this cert is in your Trusted Root store.
+
+Open **PowerShell as Administrator** and run:
+
+```powershell
+$cert = "$env:APPDATA\Hawcx\agent\certs\agent.pem"
+Import-Certificate -FilePath $cert -CertStoreLocation Cert:\LocalMachine\Root
+```
+
+Verify in Chrome by visiting <https://127.0.0.1:4443/v1/health> — you should see the JSON without a security warning. (If Chrome still warns, fully quit and relaunch it so it re-reads the trust store.)
+
+## 3. Build and run the demo app
+
+Build the SDK wrapper, then start the Express server:
+
+```powershell
+cd sdk-wrapper
+npm install
+npm run build
+cd ..\demo-app
+npm install
+npm start
+```
+
+Open <http://localhost:3000>.
+
+## 4. Run the flow
+
+1. Enter your email in the form and click **Sign in with Hawcx**.
+2. **First time only:** the email-OTP enrollment flow will run (an OTP is emailed; enter it in the prompt). Once verified, a Windows Hello prompt appears for the enrollment confirmation. Approve it.
+3. **Every time after that:** Windows Hello pops up directly (within ~1s). Authenticate with fingerprint, face, or PIN.
+4. The page should display **Welcome, {email}** within ~3 seconds and show whether the desktop agent or browser fallback was used.
+
+## 5. Verify the security properties
+
+In a second terminal:
+
+```powershell
+# Loopback bind only — should NOT show 0.0.0.0
+netstat -an | Select-String 4443
+
+# Encrypted key on disk — should NOT contain readable PEM/key text
+Get-Content "$env:APPDATA\Hawcx\agent\keys\*.key" -Encoding Byte -TotalCount 64 | Format-Hex
+```
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `cargo tauri dev` fails with `link.exe: extra operand` | Your shell's PATH has GNU `link` (e.g. Git Bash / coreutils) shadowing MSVC's linker. Run from PowerShell or a Visual Studio Developer Prompt. |
+| Tray icon doesn't appear | Make sure no firewall or AV is blocking the agent. Check stderr output of `cargo tauri dev` for errors. |
+| Chrome shows `NET::ERR_CERT_AUTHORITY_INVALID` after trust step | Quit Chrome fully (including background processes) and relaunch. |
+| Hello prompt never appears | `UserConsentVerifier::CheckAvailabilityAsync` returned non-`Available`. Configure Windows Hello in **Settings → Accounts → Sign-in options**. |
+| `HAWCX_CONFIG_ID is not set` on agent startup | Set the env var in the same shell that launches `cargo tauri dev`. |
+| Welcome shows but says "no desktop agent" | Cert isn't trusted by Chrome. Run the `Import-Certificate` step in step 2 from an admin PowerShell. |
+| `EXCHANGE_FAILED: HTTP 404` from `/api/exchange` | `HAWCX_BASE_URL` should include the `/v1` suffix for the protocol API. The demo server strips `/v1` automatically before initializing the OAuth client. |

@@ -1,0 +1,637 @@
+// Local Ed25519 keypair persistence with Windows DPAPI encryption.
+// Per spec §4.7: keys live at %APPDATA%\Hawcx\agent\keys\{sha256_hex(email)}.key,
+// encrypted at rest via CryptProtectData (user scope, no entropy). The
+// `KeyStore` trait exists so a future TpmKeyStore can drop in without
+// touching the call sites in handlers/.
+
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
+};
+
+use crate::crypto;
+use crate::tpm;
+use crate::zka::DeviceRecord;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("could not resolve %APPDATA%")]
+    NoConfigDir,
+    #[error("io error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("DPAPI {op} failed: {source}")]
+    Dpapi {
+        op: &'static str,
+        #[source]
+        source: windows::core::Error,
+    },
+    #[error("malformed key material on disk")]
+    Corrupt,
+    #[error(transparent)]
+    Crypto(#[from] crypto::CryptoError),
+    #[error("device record JSON (de)serialization failed: {0}")]
+    Serde(String),
+    #[error("TPM-bound wrap/unwrap failed: {0}")]
+    Tpm(#[from] tpm::TpmError),
+}
+
+/// Public summary of one enrolled account. Safe to expose over HTTP — no
+/// secret bytes, just the identifiers needed to drive an account picker.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AccountSummary {
+    pub config_id: String,
+    pub email: String,
+    pub algorithm: String,
+    pub enrolled_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+pub trait KeyStore: Send + Sync {
+    fn generate_and_store(&self, email: &str) -> Result<VerifyingKey, StoreError>;
+    fn load(&self, email: &str) -> Result<SigningKey, StoreError>;
+    fn exists(&self, email: &str) -> bool;
+
+    // Phase A — full ZKA device records (UAK + peer pub + combinedprs).
+    // Keyed by (config_id, email) since one machine can serve multiple Hawcx
+    // tenants if you log into more than one project.
+    fn save_device_record(
+        &self,
+        config_id: &str,
+        email: &str,
+        record: &DeviceRecord,
+    ) -> Result<(), StoreError>;
+    fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError>;
+    fn device_record_exists(&self, config_id: &str, email: &str) -> bool;
+    fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError>;
+
+    /// List every enrolled account on disk for this Windows user. Used by the
+    /// browser-side account picker (the "Sign in with Hawcx" multi-account
+    /// flow). Returns empty Vec if no accounts are enrolled.
+    fn list_accounts(&self) -> Result<Vec<AccountSummary>, StoreError>;
+
+    /// True when load/save_device_record themselves require Windows Hello to
+    /// release the bytes (TpmKeyStore). Handlers use this to skip a second,
+    /// redundant `biometric::verify_user_presence` prompt. DPAPI-backed stores
+    /// return false — they need the explicit gate.
+    fn is_hello_gated(&self) -> bool {
+        false
+    }
+}
+
+pub struct DpapiKeyStore {
+    pub(crate) keys_dir: PathBuf,
+}
+
+impl DpapiKeyStore {
+    /// Build a store rooted at `%APPDATA%\Hawcx\agent\keys`.
+    pub fn from_appdata() -> Result<Self, StoreError> {
+        let base = dirs::config_dir().ok_or(StoreError::NoConfigDir)?;
+        let keys_dir = base.join("Hawcx").join("agent").join("keys");
+        std::fs::create_dir_all(&keys_dir).map_err(|e| StoreError::Io {
+            path: keys_dir.clone(),
+            source: e,
+        })?;
+        Ok(Self { keys_dir })
+    }
+
+    /// Build a store rooted at an arbitrary directory. Test-only convenience.
+    #[cfg(test)]
+    pub fn at_dir(dir: PathBuf) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(&dir).map_err(|e| StoreError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+        Ok(Self { keys_dir: dir })
+    }
+
+    fn path_for(&self, email: &str) -> PathBuf {
+        let mut h = Sha256::new();
+        h.update(email.as_bytes());
+        let digest = h.finalize();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        self.keys_dir.join(format!("{hex}.key"))
+    }
+
+    /// Phase A — device-record path keyed on (config_id, email).
+    /// Lives in a sibling subdirectory so it's clear which files are full
+    /// ZKA records vs. the bare Ed25519-only files used by Phase 6.
+    pub(crate) fn device_record_path(&self, config_id: &str, email: &str) -> PathBuf {
+        let mut h = Sha256::new();
+        h.update(email.as_bytes());
+        h.update(b"|");
+        h.update(config_id.as_bytes());
+        let digest = h.finalize();
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        self.keys_dir.join("sdk").join(format!("{hex}.dev"))
+    }
+}
+
+impl KeyStore for DpapiKeyStore {
+    fn generate_and_store(&self, email: &str) -> Result<VerifyingKey, StoreError> {
+        let signing = crypto::generate_keypair();
+        let verifying = signing.verifying_key();
+
+        let secret = crypto::signing_key_to_bytes(&signing);
+        let encrypted = dpapi_encrypt(&secret)?;
+
+        let path = self.path_for(email);
+        write_file(&path, &encrypted)?;
+        Ok(verifying)
+    }
+
+    fn load(&self, email: &str) -> Result<SigningKey, StoreError> {
+        let path = self.path_for(email);
+        let encrypted = read_file(&path)?;
+        let plaintext = dpapi_decrypt(&encrypted)?;
+        let signing = crypto::signing_key_from_bytes(&plaintext)?;
+        Ok(signing)
+    }
+
+    fn exists(&self, email: &str) -> bool {
+        self.path_for(email).is_file()
+    }
+
+    fn save_device_record(
+        &self,
+        config_id: &str,
+        email: &str,
+        record: &DeviceRecord,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(record).map_err(|e| StoreError::Serde(e.to_string()))?;
+        let encrypted = dpapi_encrypt(&json)?;
+        let path = self.device_record_path(config_id, email);
+        write_file(&path, &encrypted)
+    }
+
+    fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError> {
+        let path = self.device_record_path(config_id, email);
+        let encrypted = read_file(&path)?;
+        let plaintext = dpapi_decrypt(&encrypted)?;
+        serde_json::from_slice(&plaintext).map_err(|e| StoreError::Serde(e.to_string()))
+    }
+
+    fn device_record_exists(&self, config_id: &str, email: &str) -> bool {
+        self.device_record_path(config_id, email).is_file()
+    }
+
+    fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
+        let path = self.device_record_path(config_id, email);
+        if !path.is_file() {
+            return Ok(());
+        }
+        std::fs::remove_file(&path).map_err(|e| StoreError::Io {
+            path: path.clone(),
+            source: e,
+        })
+    }
+
+    fn list_accounts(&self) -> Result<Vec<AccountSummary>, StoreError> {
+        let dir = self.keys_dir.join("sdk");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let mut accounts = Vec::new();
+        let entries = std::fs::read_dir(&dir).map_err(|e| StoreError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+
+        for entry in entries {
+            let entry = entry.map_err(|e| StoreError::Io {
+                path: dir.clone(),
+                source: e,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("dev") {
+                continue;
+            }
+
+            // Skip files we can't decrypt instead of failing the whole list —
+            // some other Windows user (or a corrupted record) shouldn't break
+            // the picker for everyone.
+            let Ok(encrypted) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(plaintext) = dpapi_decrypt(&encrypted) else {
+                continue;
+            };
+            let Ok(record): Result<DeviceRecord, _> = serde_json::from_slice(&plaintext) else {
+                continue;
+            };
+
+            accounts.push(AccountSummary {
+                config_id: record.config_id,
+                email: record.email,
+                algorithm: record.algorithm_type,
+                enrolled_at_ms: record.enrolled_at_ms,
+                expires_at_ms: record.expires_at_ms,
+            });
+        }
+
+        // Most-recently-enrolled first matches the Google picker ordering.
+        accounts.sort_by_key(|a| std::cmp::Reverse(a.enrolled_at_ms));
+        Ok(accounts)
+    }
+}
+
+// =============================================================================
+// Phase A.6 — TpmKeyStore
+//
+// Same on-disk layout idea as DpapiKeyStore but the wrap algorithm changes
+// from CryptProtectData to a Hello-bound KeyCredential (see tpm.rs). Each
+// account on disk is stored as TWO files:
+//
+//   keys/sdk/<hash>.meta  — plaintext JSON of the picker-relevant fields
+//                           (config_id, email, algorithm, enrolled_at,
+//                            expires_at). Lets `list_accounts` populate the
+//                            UI without firing Hello.
+//   keys/sdk/<hash>.dev   — TPM-wrapped JSON of the full DeviceRecord. Both
+//                            save and load fire Hello.
+//
+// The Phase 6 generate_and_store / load / exists path (Ed25519-only) stays
+// on DPAPI by delegating to an embedded DpapiKeyStore. Existing Phase 6
+// callers don't need to change.
+// =============================================================================
+
+pub struct TpmKeyStore {
+    inner: DpapiKeyStore,
+}
+
+impl TpmKeyStore {
+    pub fn from_appdata() -> Result<Self, StoreError> {
+        Ok(Self {
+            inner: DpapiKeyStore::from_appdata()?,
+        })
+    }
+
+    fn dev_path(&self, config_id: &str, email: &str) -> PathBuf {
+        self.inner.device_record_path(config_id, email)
+    }
+
+    fn meta_path(&self, config_id: &str, email: &str) -> PathBuf {
+        let p = self.dev_path(config_id, email);
+        p.with_extension("meta")
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DeviceRecordMeta {
+    config_id: String,
+    email: String,
+    algorithm: String,
+    enrolled_at_ms: i64,
+    expires_at_ms: i64,
+}
+
+impl KeyStore for TpmKeyStore {
+    fn generate_and_store(&self, email: &str) -> Result<VerifyingKey, StoreError> {
+        // Phase 6 stays on DPAPI; Phase A.6 only changes device-record wrap.
+        self.inner.generate_and_store(email)
+    }
+
+    fn load(&self, email: &str) -> Result<SigningKey, StoreError> {
+        self.inner.load(email)
+    }
+
+    fn exists(&self, email: &str) -> bool {
+        self.inner.exists(email)
+    }
+
+    fn save_device_record(
+        &self,
+        config_id: &str,
+        email: &str,
+        record: &DeviceRecord,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_vec(record).map_err(|e| StoreError::Serde(e.to_string()))?;
+
+        // Hello fires here.
+        let wrapped = tpm::wrap_blocking_for_storage(config_id, email, &json)?;
+
+        write_file(&self.dev_path(config_id, email), &wrapped)?;
+
+        // Plaintext metadata sidecar — no secrets, drives the picker.
+        let meta = DeviceRecordMeta {
+            config_id: record.config_id.clone(),
+            email: record.email.clone(),
+            algorithm: record.algorithm_type.clone(),
+            enrolled_at_ms: record.enrolled_at_ms,
+            expires_at_ms: record.expires_at_ms,
+        };
+        let meta_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
+        write_file(&self.meta_path(config_id, email), &meta_bytes)?;
+        Ok(())
+    }
+
+    fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError> {
+        let wrapped = read_file(&self.dev_path(config_id, email))?;
+        // Hello fires here.
+        let plaintext = tpm::unwrap_blocking_for_storage(config_id, email, &wrapped)?;
+        serde_json::from_slice(&plaintext).map_err(|e| StoreError::Serde(e.to_string()))
+    }
+
+    fn device_record_exists(&self, config_id: &str, email: &str) -> bool {
+        self.dev_path(config_id, email).is_file()
+    }
+
+    fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
+        let dev = self.dev_path(config_id, email);
+        let meta = self.meta_path(config_id, email);
+        if dev.is_file() {
+            std::fs::remove_file(&dev).map_err(|e| StoreError::Io {
+                path: dev.clone(),
+                source: e,
+            })?;
+        }
+        if meta.is_file() {
+            std::fs::remove_file(&meta).map_err(|e| StoreError::Io {
+                path: meta.clone(),
+                source: e,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn is_hello_gated(&self) -> bool {
+        true
+    }
+
+    fn list_accounts(&self) -> Result<Vec<AccountSummary>, StoreError> {
+        let dir = self.inner.keys_dir.join("sdk");
+        if !dir.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let entries = std::fs::read_dir(&dir).map_err(|e| StoreError::Io {
+            path: dir.clone(),
+            source: e,
+        })?;
+
+        let mut accounts = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| StoreError::Io {
+                path: dir.clone(),
+                source: e,
+            })?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("meta") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(meta): Result<DeviceRecordMeta, _> = serde_json::from_slice(&bytes) else {
+                continue;
+            };
+            accounts.push(AccountSummary {
+                config_id: meta.config_id,
+                email: meta.email,
+                algorithm: meta.algorithm,
+                enrolled_at_ms: meta.enrolled_at_ms,
+                expires_at_ms: meta.expires_at_ms,
+            });
+        }
+
+        accounts.sort_by_key(|a| std::cmp::Reverse(a.enrolled_at_ms));
+        Ok(accounts)
+    }
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>, StoreError> {
+    std::fs::read(path).map_err(|e| StoreError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+fn write_file(path: &Path, contents: &[u8]) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| StoreError::Io {
+            path: parent.to_path_buf(),
+            source: e,
+        })?;
+    }
+    std::fs::write(path, contents).map_err(|e| StoreError::Io {
+        path: path.to_path_buf(),
+        source: e,
+    })
+}
+
+/// Encrypt with Windows DPAPI (current-user scope, no entropy, no description).
+fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: plaintext.len() as u32,
+        pbData: plaintext.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+
+    unsafe { CryptProtectData(&input, PCWSTR::null(), None, None, None, 0, &mut output) }.map_err(
+        |e| StoreError::Dpapi {
+            op: "CryptProtectData",
+            source: e,
+        },
+    )?;
+
+    if output.pbData.is_null() {
+        return Err(StoreError::Corrupt);
+    }
+
+    // Copy the encrypted buffer out, then free the LocalAlloc'd output.
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe {
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+    }
+    Ok(encrypted)
+}
+
+/// Decrypt a DPAPI-protected buffer back to plaintext.
+fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, StoreError> {
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: ciphertext.len() as u32,
+        pbData: ciphertext.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+
+    unsafe { CryptUnprotectData(&input, None, None, None, None, 0, &mut output) }.map_err(|e| {
+        StoreError::Dpapi {
+            op: "CryptUnprotectData",
+            source: e,
+        }
+    })?;
+
+    if output.pbData.is_null() {
+        return Err(StoreError::Corrupt);
+    }
+
+    let plaintext =
+        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+    unsafe {
+        let _ = LocalFree(HLOCAL(output.pbData as *mut _));
+    }
+    Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, Verifier};
+
+    fn temp_store() -> (DpapiKeyStore, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let store = DpapiKeyStore::at_dir(tmp.path().to_path_buf()).expect("store");
+        (store, tmp)
+    }
+
+    #[test]
+    fn dpapi_round_trip_preserves_random_payload() {
+        let payload: Vec<u8> = (0..512).map(|i| (i % 251) as u8).collect();
+        let encrypted = dpapi_encrypt(&payload).expect("encrypt");
+        assert_ne!(encrypted, payload, "ciphertext must differ from plaintext");
+        let decrypted = dpapi_decrypt(&encrypted).expect("decrypt");
+        assert_eq!(decrypted, payload);
+    }
+
+    #[test]
+    fn key_store_full_lifecycle_signs_and_verifies() {
+        let (store, _tmp) = temp_store();
+        let email = "lifecycle@example.com";
+
+        assert!(!store.exists(email));
+        let public = store.generate_and_store(email).expect("generate_and_store");
+        assert!(store.exists(email));
+
+        let signing = store.load(email).expect("load");
+        assert_eq!(signing.verifying_key().to_bytes(), public.to_bytes());
+
+        let challenge = b"challenge-bytes-from-the-idp";
+        let sig = signing.sign(challenge);
+        public.verify(challenge, &sig).expect("verify");
+    }
+
+    #[test]
+    fn key_store_paths_are_email_distinct() {
+        let (store, _tmp) = temp_store();
+        let a = store.path_for("alice@example.com");
+        let b = store.path_for("bob@example.com");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn missing_key_yields_io_error() {
+        let (store, _tmp) = temp_store();
+        let err = store.load("nobody@example.com").unwrap_err();
+        match err {
+            StoreError::Io { .. } => {}
+            other => panic!("expected Io, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn device_record_round_trip() {
+        let (store, _tmp) = temp_store();
+        let outcome = crate::zka::setup_device("cfg-1", "user@example.com", "demo").unwrap();
+
+        assert!(!store.device_record_exists("cfg-1", "user@example.com"));
+        store
+            .save_device_record("cfg-1", "user@example.com", &outcome.record)
+            .expect("save");
+        assert!(store.device_record_exists("cfg-1", "user@example.com"));
+
+        let loaded = store
+            .load_device_record("cfg-1", "user@example.com")
+            .expect("load");
+        assert_eq!(loaded.algorithm_type, outcome.record.algorithm_type);
+        assert_eq!(loaded.uak_secret, outcome.record.uak_secret);
+        assert_eq!(loaded.peer_public, outcome.record.peer_public);
+        assert_eq!(loaded.combinedprs, outcome.record.combinedprs);
+        assert_eq!(loaded.iv0, outcome.record.iv0);
+        assert_eq!(loaded.expires_at_ms, outcome.record.expires_at_ms);
+
+        store
+            .delete_device_record("cfg-1", "user@example.com")
+            .expect("delete");
+        assert!(!store.device_record_exists("cfg-1", "user@example.com"));
+    }
+
+    #[test]
+    fn list_accounts_returns_every_enrolled_record() {
+        let (store, _tmp) = temp_store();
+
+        // Enroll three accounts across two tenants.
+        let a = crate::zka::setup_device("cfg-A", "alice@example.com", "demo").unwrap();
+        store
+            .save_device_record("cfg-A", "alice@example.com", &a.record)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = crate::zka::setup_device("cfg-A", "bob@example.com", "demo").unwrap();
+        store
+            .save_device_record("cfg-A", "bob@example.com", &b.record)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c = crate::zka::setup_device("cfg-B", "alice@example.com", "demo").unwrap();
+        store
+            .save_device_record("cfg-B", "alice@example.com", &c.record)
+            .unwrap();
+
+        let accounts = store.list_accounts().expect("list");
+        assert_eq!(accounts.len(), 3);
+
+        // Most recent first.
+        assert_eq!(accounts[0].config_id, "cfg-B");
+        assert_eq!(accounts[0].email, "alice@example.com");
+        assert_eq!(accounts[2].config_id, "cfg-A");
+        assert_eq!(accounts[2].email, "alice@example.com");
+
+        // Algorithm is faithfully reflected.
+        assert!(accounts.iter().all(|a| a.algorithm.starts_with("X25519")));
+    }
+
+    #[test]
+    fn list_accounts_on_empty_store_returns_empty() {
+        let (store, _tmp) = temp_store();
+        let accounts = store.list_accounts().expect("list");
+        assert!(accounts.is_empty());
+    }
+
+    #[test]
+    fn device_record_paths_are_keyed_by_email_and_config_id() {
+        let (store, _tmp) = temp_store();
+        let a = store.device_record_path("cfg-A", "user@example.com");
+        let b = store.device_record_path("cfg-B", "user@example.com");
+        let c = store.device_record_path("cfg-A", "other@example.com");
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn ciphertext_on_disk_is_not_plaintext_secret() {
+        let (store, _tmp) = temp_store();
+        let email = "leak-check@example.com";
+        let public = store.generate_and_store(email).expect("store");
+        let on_disk = std::fs::read(store.path_for(email)).expect("read");
+        // The 32-byte verifying key (public) is OK on disk, but the secret
+        // half must NOT appear in plaintext.
+        let signing_again = store.load(email).expect("load");
+        let secret_bytes = crypto::signing_key_to_bytes(&signing_again);
+        assert_ne!(public.to_bytes(), [0u8; 32], "sanity");
+        assert!(
+            on_disk
+                .windows(secret_bytes.len())
+                .all(|w| w != secret_bytes),
+            "secret key bytes must not appear in plaintext on disk"
+        );
+    }
+}

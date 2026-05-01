@@ -1,0 +1,112 @@
+[package]
+name = "hawcx-desktop-agent"
+version = "0.1.0"
+description = "Hawcx Desktop Agent — Windows Hello-gated localhost authentication bridge"
+authors = ["Hawcx Engineering"]
+license = "Proprietary"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "hawcx-desktop-agent"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-opener = "2"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# HTTPS server
+axum = "0.7"
+axum-server = { version = "0.7", features = ["tls-rustls"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+
+# TLS / cert generation
+rcgen = "0.13"
+rustls = { version = "0.23", features = ["aws-lc-rs"] }
+
+# Crypto
+ed25519-dalek = { version = "2", features = ["rand_core", "pkcs8"] }
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+
+# Phase A — full ZKA in Rust. X25519 DH + HKDF-SHA256 + AES-GCM-256.
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+aes-gcm = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+
+# In-memory wrap-key cache in tpm.rs (Hello dedup).
+once_cell = "1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# HTTP client (for Hawcx IDP)
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+# Async trait sugar for the IdpClient trait + dyn dispatch in handlers.
+async-trait = "0.1"
+
+# URL parsing (used by config + idp_client)
+url = { version = "2", features = ["serde"] }
+
+# Time (used by rcgen cert validity)
+time = { version = "0.3", features = ["std"] }
+
+# Windows-specific (UserConsentVerifier + DPAPI)
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Security_Credentials",
+    "Security_Credentials_UI",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+
+[dependencies.thiserror]
+version = "1"
+
+[dependencies.tracing]
+version = "0.1"
+
+[dependencies.tracing-subscriber]
+version = "0.3"
+features = ["env-filter", "fmt"]
+
+[dependencies.dirs]
+version = "5"
+
+[dependencies.uuid]
+version = "1"
+features = ["v4", "serde"]
+
+[dev-dependencies]
+tempfile = "3"
+wiremock = "0.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[features]
+# this feature is used for production builds or when a dev server is not specified, DO NOT REMOVE!!
+custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true

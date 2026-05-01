@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Hawcx Demo</title>
+  </head>
+  <body>
+    <h1>Hawcx Demo</h1>
+    <form id="login-form">
+      <label>
+        Email
+        <input id="email" type="email" required autocomplete="email" />
+      </label>
+      <button type="submit" id="login-button">Sign in with Hawcx</button>
+    </form>
+    <p id="status" aria-live="polite"></p>
+    <section id="welcome" hidden>
+      <h2>Welcome, <span id="welcome-email"></span></h2>
+      <p id="welcome-method"></p>
+    </section>
+    <script type="module" src="/login.js"></script>
+  </body>
+</html>
