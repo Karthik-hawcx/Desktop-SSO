@@ -14,6 +14,7 @@ mod crypto;
 mod error;
 mod handlers;
 mod idp_client;
+mod ncrypt;
 mod server;
 mod state;
 mod storage;
