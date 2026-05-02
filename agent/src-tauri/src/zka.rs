@@ -210,6 +210,13 @@ pub struct SetupOutcome {
     pub record: DeviceRecord,
 }
 
+/// Output of `handle_device_challenge`. Forwarded by the SDK as the
+/// `submit_signature` action.
+pub struct ChallengeOutcome {
+    pub signature_b64: String,
+    pub mapp_b64: String,
+}
+
 /// Phase A.3.1 — agent runs the full setup_device flow end-to-end.
 /// Generates a fresh UAK, peer keypair, Ed25519 signing keypair; derives
 /// sk0/sk1/sk2/hds/dfp; builds keyset + hindex; returns the SDK-bound
@@ -342,6 +349,41 @@ pub fn setup_device(
     })
 }
 
+/// Phase A.3.1 — sign an IDP-issued challenge with the Ed25519 secret
+/// stored in the record. Hello gating happens at the handler layer
+/// (challenge_handler) — this function is pure crypto.
+///
+/// The signed message is `challenge_bytes || domain_utf8`, matching what
+/// the IDP's `verify_ed25519_signature` reconstructs server-side.
+pub fn handle_device_challenge(
+    record: &DeviceRecord,
+    challenge_b64: &str,
+    domain: &str,
+) -> Result<ChallengeOutcome, ZkaError> {
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    if record.ed25519_secret == [0u8; 32] {
+        return Err(ZkaError::Invalid(
+            "record has no Ed25519 secret (legacy A.3 schema?)".into(),
+        ));
+    }
+
+    let signing = SigningKey::from_bytes(&record.ed25519_secret);
+
+    let challenge_bytes = STANDARD.decode(challenge_b64)?;
+    let mut message = Vec::with_capacity(challenge_bytes.len() + domain.len());
+    message.extend_from_slice(&challenge_bytes);
+    message.extend_from_slice(domain.as_bytes());
+
+    let signature = signing.sign(&message);
+
+    Ok(ChallengeOutcome {
+        signature_b64: STANDARD.encode(signature.to_bytes()),
+        mapp_b64: STANDARD.encode(&message),
+    })
+}
+
 fn aes_gcm_encrypt(
     key: &[u8; 32],
     nonce: &[u8],
@@ -396,6 +438,85 @@ mod tests {
             x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         };
         assert!(x25519_public_from_jwk(&bad).is_err());
+    }
+
+    #[test]
+    fn setup_then_handle_challenge_round_trip() {
+        use base64::engine::general_purpose::STANDARD;
+        use ed25519_dalek::Verifier;
+
+        let outcome = super::setup_device(
+            "cfg",
+            "user@example.com",
+            "https://demo.example/",
+            super::ALGORITHM_X25519,
+        )
+        .unwrap();
+
+        let challenge_b64 = STANDARD.encode(b"server-challenge-bytes-here");
+        let signed = super::handle_device_challenge(
+            &outcome.record,
+            &challenge_b64,
+            "https://demo.example/",
+        )
+        .unwrap();
+
+        let mut expected = STANDARD.decode(&challenge_b64).unwrap();
+        expected.extend_from_slice(b"https://demo.example/");
+        assert_eq!(STANDARD.decode(&signed.mapp_b64).unwrap(), expected);
+
+        // Recover pus from keyset (server-side simulation).
+        let keyset = STANDARD.decode(&outcome.keyset_b64).unwrap();
+        let sk2 = STANDARD.decode(&outcome.sk2_b64).unwrap();
+        let (iv2, ct) = keyset.split_at(12);
+        let plaintext = decrypt_aes_gcm_for_test(&sk2.try_into().unwrap(), iv2, ct);
+        let pus_raw: [u8; 32] = plaintext[..32].try_into().unwrap();
+
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(&pus_raw).unwrap();
+        let sig_bytes = STANDARD.decode(&signed.signature_b64).unwrap();
+        let sig =
+            ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
+        verifying.verify(&expected, &sig).expect("signature must verify");
+    }
+
+    /// Test-only AES-GCM decrypt mirroring the IDP's
+    /// `decrypt_keyset_with_sk2`. Lives in test module; production code
+    /// never decrypts its own keyset (the IDP does).
+    fn decrypt_aes_gcm_for_test(key: &[u8; 32], nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+        use aes_gcm::aead::{Aead, KeyInit, Payload};
+        use aes_gcm::{Aes256Gcm, Nonce};
+        let cipher = Aes256Gcm::new(key.into());
+        let nonce = Nonce::from_slice(nonce);
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: &[],
+                },
+            )
+            .expect("test decrypt")
+    }
+
+    #[test]
+    fn handle_challenge_rejects_legacy_record_without_ed25519_secret() {
+        let legacy = super::DeviceRecord {
+            config_id: "cfg".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: super::ALGORITHM_X25519.into(),
+            uak_secret: [42u8; 32],
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [0u8; 32],
+            keyset_b64: String::new(),
+            hindex_b64: String::new(),
+            sk2_b64: String::new(),
+            enrolled_at_ms: 0,
+            expires_at_ms: 0,
+        };
+        let r = super::handle_device_challenge(&legacy, "Y2g", "demo");
+        assert!(matches!(r, Err(super::ZkaError::Invalid(_))));
     }
 
     #[test]
