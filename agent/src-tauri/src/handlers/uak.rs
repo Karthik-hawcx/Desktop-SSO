@@ -11,11 +11,14 @@
 
 use axum::extract::State;
 use axum::Json;
+use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
 use crate::error::AgentError;
 use crate::state::AppState;
-use crate::zka::X25519Jwk;
+use crate::zka::{x25519_public_to_jwk, DeviceRecord, X25519Jwk, ALGORITHM_X25519};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRequest {
@@ -77,10 +80,67 @@ pub struct DeleteResponse {
 }
 
 pub async fn create_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<CreateRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<CreateRequest>,
 ) -> Result<Json<CreateResponse>, AgentError> {
-    Err(AgentError::Internal("uak_create not implemented yet".into()))
+    if req.email.trim().is_empty() {
+        return Err(AgentError::BadRequest("email is required".into()));
+    }
+    if req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest("config_id is required".into()));
+    }
+
+    tracing::info!(
+        email = %req.email,
+        config_id = %req.config_id,
+        "Creating UAK record"
+    );
+
+    // Fresh X25519 keypair. Ed25519 fields stay zero — the SDK still owns
+    // signing-key derivation post-A.3 (see spec §3 "Agent record ↔ UAK").
+    let uak_secret = X25519Secret::random_from_rng(OsRng);
+    let uak_public = X25519Public::from(&uak_secret);
+    let public_bytes = uak_public.to_bytes();
+
+    // The agent's DeviceRecord doesn't carry domain — it's keyed on
+    // (config_id, email) and the SDK can re-supply domain at derive time.
+    // We accept domain in the request for symmetry with the SDK's
+    // setup_device flow but don't persist it.
+    let _ = &req.domain;
+    let record = DeviceRecord {
+        config_id: req.config_id.clone(),
+        email: req.email.clone(),
+        algorithm_type: ALGORITHM_X25519.into(),
+        uak_secret: uak_secret.to_bytes(),
+        peer_public: [0u8; 32],
+        combinedprs: Vec::new(),
+        iv0: [0u8; 12],
+        enrolled_at_ms: chrono_now_ms(),
+        expires_at_ms: 0,
+    };
+
+    state
+        .key_store
+        .save_device_record(&req.config_id, &req.email, &record)
+        .map_err(|e| AgentError::Internal(format!("uak persist failed: {e}")))?;
+
+    if let Some(handle) = state.app_handle.get() {
+        if let Err(e) = handle.emit("device-enrolled", ()) {
+            tracing::warn!(error = %e, "Failed to emit device-enrolled event");
+        }
+    }
+
+    Ok(Json(CreateResponse {
+        public_jwk: x25519_public_to_jwk(&public_bytes),
+    }))
+}
+
+fn chrono_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub async fn lookup_handler(
@@ -102,4 +162,55 @@ pub async fn delete_handler(
     Json(_req): Json<DeleteRequest>,
 ) -> Result<Json<DeleteResponse>, AgentError> {
     Err(AgentError::Internal("uak_delete not implemented yet".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::idp_client::testing::MockIdpClient;
+    use crate::storage::DpapiKeyStore;
+    use std::sync::Arc;
+
+    fn test_state() -> (AppState, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let key_store: Arc<dyn crate::storage::KeyStore> =
+            Arc::new(DpapiKeyStore::at_dir(tmp.path().to_path_buf()).expect("store"));
+        let mock = Arc::new(MockIdpClient::ok("auth-code", "device-1"));
+        let cfg = Arc::new(Config {
+            base_url: url::Url::parse("https://test.example/").unwrap(),
+            config_id: "test-config-id".into(),
+            agent_port: 4443,
+        });
+        (
+            AppState {
+                config: cfg,
+                idp: mock,
+                key_store,
+                app_handle: Arc::new(std::sync::OnceLock::new()),
+            },
+            tmp,
+        )
+    }
+
+    #[tokio::test]
+    async fn create_persists_and_returns_jwk() {
+        let (state, _tmp) = test_state();
+        let req = CreateRequest {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            domain: "example.com".into(),
+        };
+        let resp = create_handler(State(state.clone()), Json(req))
+            .await
+            .expect("create succeeds");
+        // JWK must round-trip back to 32 raw bytes.
+        let raw = crate::zka::x25519_public_from_jwk(&resp.0.public_jwk).expect("decode");
+        assert_eq!(raw.len(), 32);
+        // A subsequent load_device_record must succeed.
+        let _record = state
+            .key_store
+            .load_device_record("tenant-A", "alice@example.com")
+            .expect("record persisted");
+    }
 }
