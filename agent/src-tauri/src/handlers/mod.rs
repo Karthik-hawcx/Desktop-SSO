@@ -6,6 +6,4 @@ pub mod enroll;
 pub mod health;
 pub mod list_accounts;
 pub mod presence;
-pub mod sdk_challenge;
-pub mod sdk_setup;
 pub mod uak;

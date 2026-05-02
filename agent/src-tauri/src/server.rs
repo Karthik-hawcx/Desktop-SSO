@@ -47,12 +47,6 @@ pub async fn run(state: AppState) -> Result<(), ServerError> {
         .route("/v1/presence_check", post(handlers::presence::handler))
         .route("/v1/enroll", post(handlers::enroll::handler))
         .route("/v1/authenticate", post(handlers::authenticate::handler))
-        // Phase A — SDK-mediated full ZKA via the agent.
-        .route("/v1/sdk_setup_device", post(handlers::sdk_setup::handler))
-        .route(
-            "/v1/sdk_device_challenge",
-            post(handlers::sdk_challenge::handler),
-        )
         // Phase A.5 — multi-account picker for "Sign in with Hawcx".
         .route("/v1/list_accounts", get(handlers::list_accounts::handler))
         // Phase A.3 — agent as canonical UAK store.

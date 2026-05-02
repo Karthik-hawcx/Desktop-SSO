@@ -214,35 +214,36 @@ counterpart, to make the distinction explicit.
 
 ---
 
-## Why the agent's crypto hooks are currently disabled in the demo
+## Phase A.3 — agent as canonical UAK store
 
-`demo-app/login.js` has `ENABLE_AGENT_CRYPTO_HOOKS = false`. The patched
-`@hawcx/core/internal/device-handler.js` looks for
-`globalThis.__HAWCX_DEVICE_HANDLERS__`; we don't install one.
+`demo-app/login.js` calls `createCryptoStorage({ agentBaseUrl, configId })`
+on every load. The vendored `@hawcx/core/crypto/crypto-storage.js` hosts a
+`RemoteCryptoStorage` class that proxies UAK keygen, lookup, derive, and
+delete to the agent over loopback (`/v1/uak_create`, `/v1/uak_lookup`,
+`/v1/uak_derive`, `/v1/uak_delete`). When the agent is unreachable the
+factory returns the original IndexedDB-backed `CryptoStorage` — graceful
+degradation for browsers without a running agent (macOS/Linux, fresh
+Windows boxes, agent-offline windows).
 
-**Why:** the agent's `setup_device` / `device_challenge` produce a `keyset`
-+ `hindex` blob that is **not byte-exact** with what the SDK's
-`generateZkpMaterials` produces. Specifically:
+**Hybrid byte-exact split:** the SDK keeps doing JWK serialization, hindex
+transcript building, and AES-GCM seal/open of the keyset blob. The agent
+owns the X25519 UAK private bytes and one composite operation: ECDH +
+HKDF-SHA256 → return `(sk0, sk2, ss_bits)` raw bytes. We never reproduced
+WebCrypto's exact JWK shape or the browser-side `dfp` in Rust — we
+sidestepped that by leaving JWK formatting where it already worked
+(WebCrypto, in-browser).
 
-- We hash raw 32-byte X25519 public bytes; the SDK hashes
-  `JSON.stringify(peerPublicKeyJWK)` — a specific WebCrypto JWK shape we
-  haven't replicated.
-- We wrap raw 32-byte Ed25519 secrets in `combinedprs`; the SDK wraps the
-  JWK-encoded private key.
-- We don't lowercase the userid before hashing (FIXED).
-- We don't include the device fingerprint (`dfp`) at all — the SDK's
-  `generateDeviceFingerprint(HDS, bui, osType)` is browser-only.
+**The legacy Phase A.2 hook path is gone.** `globalThis.__HAWCX_DEVICE_HANDLERS__`
+no longer exists; the agent's `/v1/sdk_setup_device` and
+`/v1/sdk_device_challenge` endpoints were deleted in Phase A.3 PR 3. Any
+"the agent's crypto hooks are disabled" guidance you see in older
+references is stale — A.3 superseded that whole approach.
 
-Net: the IDP accepts our enrollment for the current session (so the flow
-completes) but **does not mark the public key as a trusted device**, so
-every login re-issues `setup_device`. With our hooks installed, every login
-also requires OTP because the IDP never recognizes the device.
-
-**Fix path:** Phase A.3 — patch the SDK's `CryptoStorage` class so reads/
-writes round-trip through the agent. The SDK keeps doing its byte-exact
-crypto, but the UAK + DeviceRecord live in the agent's TPM-bound keystore
-instead of IndexedDB. The keys must be `extractable: true` for round-trip;
-small security model shift but the right tradeoff for a Hello-gated agent.
+**Migration note:** users who enrolled before A.3 had their UAK in
+IndexedDB wrapped under a WebCrypto-generated keypair. After upgrading,
+the agent serves a fresh UAK and the SDK's stale `DeviceRecord` can't be
+unwrapped. They need a one-time wipe (tray Forget + DevTools Clear IDB) —
+documented in `docs/DEMO.md` "One-time migration when upgrading to Phase A.3".
 
 ---
 

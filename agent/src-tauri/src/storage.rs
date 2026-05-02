@@ -71,7 +71,6 @@ pub trait KeyStore: Send + Sync {
         record: &DeviceRecord,
     ) -> Result<(), StoreError>;
     fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError>;
-    fn device_record_exists(&self, config_id: &str, email: &str) -> bool;
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError>;
 
     /// List every enrolled account on disk for this Windows user. Used by the
@@ -178,10 +177,6 @@ impl KeyStore for DpapiKeyStore {
         let encrypted = read_file(&path)?;
         let plaintext = dpapi_decrypt(&encrypted)?;
         serde_json::from_slice(&plaintext).map_err(|e| StoreError::Serde(e.to_string()))
-    }
-
-    fn device_record_exists(&self, config_id: &str, email: &str) -> bool {
-        self.device_record_path(config_id, email).is_file()
     }
 
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
@@ -339,10 +334,6 @@ impl KeyStore for TpmKeyStore {
         // Hello fires here.
         let plaintext = tpm::unwrap_blocking_for_storage(config_id, email, &wrapped)?;
         serde_json::from_slice(&plaintext).map_err(|e| StoreError::Serde(e.to_string()))
-    }
-
-    fn device_record_exists(&self, config_id: &str, email: &str) -> bool {
-        self.dev_path(config_id, email).is_file()
     }
 
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
@@ -538,31 +529,56 @@ mod tests {
         }
     }
 
+    fn fresh_uak_record(config_id: &str, email: &str) -> crate::zka::DeviceRecord {
+        use rand::rngs::OsRng;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use x25519_dalek::StaticSecret;
+        let secret = StaticSecret::random_from_rng(OsRng);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        crate::zka::DeviceRecord {
+            config_id: config_id.into(),
+            email: email.into(),
+            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            uak_secret: secret.to_bytes(),
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            enrolled_at_ms: now_ms,
+            expires_at_ms: 0,
+        }
+    }
+
     #[test]
     fn device_record_round_trip() {
         let (store, _tmp) = temp_store();
-        let outcome = crate::zka::setup_device("cfg-1", "user@example.com", "demo").unwrap();
+        let record = fresh_uak_record("cfg-1", "user@example.com");
 
-        assert!(!store.device_record_exists("cfg-1", "user@example.com"));
+        assert!(store
+            .load_device_record("cfg-1", "user@example.com")
+            .is_err());
         store
-            .save_device_record("cfg-1", "user@example.com", &outcome.record)
+            .save_device_record("cfg-1", "user@example.com", &record)
             .expect("save");
-        assert!(store.device_record_exists("cfg-1", "user@example.com"));
 
         let loaded = store
             .load_device_record("cfg-1", "user@example.com")
             .expect("load");
-        assert_eq!(loaded.algorithm_type, outcome.record.algorithm_type);
-        assert_eq!(loaded.uak_secret, outcome.record.uak_secret);
-        assert_eq!(loaded.peer_public, outcome.record.peer_public);
-        assert_eq!(loaded.combinedprs, outcome.record.combinedprs);
-        assert_eq!(loaded.iv0, outcome.record.iv0);
-        assert_eq!(loaded.expires_at_ms, outcome.record.expires_at_ms);
+        assert_eq!(loaded.algorithm_type, record.algorithm_type);
+        assert_eq!(loaded.uak_secret, record.uak_secret);
+        assert_eq!(loaded.peer_public, record.peer_public);
+        assert_eq!(loaded.combinedprs, record.combinedprs);
+        assert_eq!(loaded.iv0, record.iv0);
+        assert_eq!(loaded.expires_at_ms, record.expires_at_ms);
 
         store
             .delete_device_record("cfg-1", "user@example.com")
             .expect("delete");
-        assert!(!store.device_record_exists("cfg-1", "user@example.com"));
+        assert!(store
+            .load_device_record("cfg-1", "user@example.com")
+            .is_err());
     }
 
     #[test]
@@ -570,19 +586,19 @@ mod tests {
         let (store, _tmp) = temp_store();
 
         // Enroll three accounts across two tenants.
-        let a = crate::zka::setup_device("cfg-A", "alice@example.com", "demo").unwrap();
+        let a = fresh_uak_record("cfg-A", "alice@example.com");
         store
-            .save_device_record("cfg-A", "alice@example.com", &a.record)
+            .save_device_record("cfg-A", "alice@example.com", &a)
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let b = crate::zka::setup_device("cfg-A", "bob@example.com", "demo").unwrap();
+        let b = fresh_uak_record("cfg-A", "bob@example.com");
         store
-            .save_device_record("cfg-A", "bob@example.com", &b.record)
+            .save_device_record("cfg-A", "bob@example.com", &b)
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let c = crate::zka::setup_device("cfg-B", "alice@example.com", "demo").unwrap();
+        let c = fresh_uak_record("cfg-B", "alice@example.com");
         store
-            .save_device_record("cfg-B", "alice@example.com", &c.record)
+            .save_device_record("cfg-B", "alice@example.com", &c)
             .unwrap();
 
         let accounts = store.list_accounts().expect("list");
