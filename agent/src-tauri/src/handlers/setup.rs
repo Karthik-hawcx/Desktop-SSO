@@ -58,6 +58,18 @@ pub async fn setup_handler(
         "Running A.3.1 setup_device"
     );
 
+    // Spec §4.4: enrollment must be presence-gated. TpmKeyStore fires Hello
+    // implicitly during wrap-key derivation; on the DPAPI fallback no Hello
+    // would otherwise fire, so we gate explicitly here. The 60s presence
+    // cache means the immediately-following challenge_handler call doesn't
+    // double-prompt on the same (config_id, email).
+    if !state.key_store.is_hello_gated() {
+        let reason = format!("Enroll this device with Hawcx for {}", req.email);
+        biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
+            .await
+            .map_err(map_hello)?;
+    }
+
     let outcome = crate::zka::setup_device(&req.config_id, &req.email, &req.domain, &req.algorithm)
         .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?;
 
@@ -207,6 +219,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "fires Windows Hello via UserConsentVerifier on DPAPI fallback path; run manually with `cargo test -- --ignored`"]
     async fn setup_handler_persists_record_and_returns_replay_tuple() {
         let (state, _tmp) = test_state();
         let req = SetupRequest {

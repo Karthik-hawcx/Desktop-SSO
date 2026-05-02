@@ -361,7 +361,7 @@ export class RemoteCryptoStorage {
     async executeSetup(setup, config) {
         const resp = await this._post("/v1/setup_device_full", {
             config_id: this.configId,
-            email: this._emailFromKey(config.userIdentifier),
+            email: this._canonEmail(config.userIdentifier),
             domain: setup.domain,
             algorithm: setup.algorithm,
         });
@@ -381,7 +381,7 @@ export class RemoteCryptoStorage {
     async executeChallenge(challenge, config) {
         const resp = await this._post("/v1/device_challenge_full", {
             config_id: this.configId,
-            email: this._emailFromKey(config.userIdentifier),
+            email: this._canonEmail(config.userIdentifier),
             challenge: challenge.challenge,
             domain: challenge.domain,
         });
@@ -401,10 +401,17 @@ export class RemoteCryptoStorage {
     async loadCachedCredentials(identifier) {
         const resp = await this._post("/v1/uak_lookup", {
             config_id: this.configId,
-            email: this._emailFromKey(identifier),
+            email: this._canonEmail(identifier),
         });
         if (!resp.exists || !resp.keyset) return undefined;
         return { keyset: resp.keyset, hindex: resp.hindex, sk2: resp.sk2 };
+    }
+
+    // trim+lowercase before _emailFromKey so a stray space or mixed case at
+    // enrollment doesn't strand the agent-side record on sign-out (which
+    // routes through clearAllForIdentifier and already trim+lowercases).
+    _canonEmail(input) {
+        return this._emailFromKey(String(input).trim().toLowerCase());
     }
 
     async isReachable() {
