@@ -47,8 +47,22 @@ pub struct LookupRequest {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum LookupResponse {
-    Found { exists: bool, public_jwk: X25519Jwk },
-    NotFound { exists: bool },
+    Found {
+        exists: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        public_jwk: Option<X25519Jwk>,
+        /// Phase A.3.1 IDP-replay tuple. Empty for pre-A.3.1 records;
+        /// populated when the agent owns the full setup_device flow.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        keyset: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hindex: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        sk2: Option<String>,
+    },
+    NotFound {
+        exists: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +172,25 @@ pub async fn lookup_handler(
         ));
     }
 
+    // Phase A.3.1 fast path: read the .meta sidecar. No Hello, no
+    // wrap-key derivation. The keyset/hindex/sk2 fields are non-secret per
+    // protocol — they go to the IDP at every login. A.3.1 callers don't
+    // need the UAK pubkey, so we skip load_device_record entirely.
+    if let Some((keyset, hindex, sk2)) =
+        state.key_store.read_replay_tuple(&req.config_id, &req.email)
+    {
+        return Ok(Json(LookupResponse::Found {
+            exists: true,
+            public_jwk: None,
+            keyset: Some(keyset),
+            hindex: Some(hindex),
+            sk2: Some(sk2),
+        }));
+    }
+
+    // Legacy / A.3 path: unwrap the DeviceRecord (fires Hello on
+    // TpmKeyStore). Used by the deprecated /v1/uak_derive consumers that
+    // need the UAK public key.
     match state
         .key_store
         .load_device_record(&req.config_id, &req.email)
@@ -167,7 +200,10 @@ pub async fn lookup_handler(
             let jwk = x25519_public_to_jwk(&public_x25519.to_bytes());
             Ok(Json(LookupResponse::Found {
                 exists: true,
-                public_jwk: jwk,
+                public_jwk: Some(jwk),
+                keyset: None,
+                hindex: None,
+                sk2: None,
             }))
         }
         Err(_) => Ok(Json(LookupResponse::NotFound { exists: false })),
@@ -437,12 +473,65 @@ mod tests {
         .await
         .expect("lookup");
         match resp.0 {
-            LookupResponse::Found { exists, public_jwk } => {
+            LookupResponse::Found { exists, public_jwk, .. } => {
                 assert!(exists);
-                let raw = crate::zka::x25519_public_from_jwk(&public_jwk).unwrap();
+                // Legacy A.3 record (no replay tuple) → fall-through path returns pubkey.
+                let jwk = public_jwk.expect("legacy record returns pubkey via load_device_record");
+                let raw = crate::zka::x25519_public_from_jwk(&jwk).unwrap();
                 assert_eq!(raw.len(), 32);
             }
             LookupResponse::NotFound { .. } => panic!("expected Found"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_a3_1_record_uses_meta_fast_path_no_pubkey() {
+        let (state, _tmp) = test_state();
+        let record = crate::zka::DeviceRecord {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            uak_secret: [0u8; 32], // A.3.1 record — no UAK
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [9u8; 32],
+            keyset_b64: "META_FAST_KEYSET".into(),
+            hindex_b64: "META_FAST_HINDEX".into(),
+            sk2_b64: "META_FAST_SK2".into(),
+            enrolled_at_ms: 1000,
+            expires_at_ms: 0,
+        };
+        state
+            .key_store
+            .save_device_record("tenant-A", "alice@example.com", &record)
+            .unwrap();
+
+        let resp = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        match resp.0 {
+            LookupResponse::Found {
+                exists,
+                public_jwk,
+                keyset,
+                hindex,
+                sk2,
+            } => {
+                assert!(exists);
+                assert!(public_jwk.is_none(), "A.3.1 fast path should skip pubkey");
+                assert_eq!(keyset.as_deref(), Some("META_FAST_KEYSET"));
+                assert_eq!(hindex.as_deref(), Some("META_FAST_HINDEX"));
+                assert_eq!(sk2.as_deref(), Some("META_FAST_SK2"));
+            }
+            _ => panic!("expected Found"),
         }
     }
 
