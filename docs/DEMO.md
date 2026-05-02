@@ -93,6 +93,20 @@ netstat -an | Select-String 4443
 Get-Content "$env:APPDATA\Hawcx\agent\keys\*.key" -Encoding Byte -TotalCount 64 | Format-Hex
 ```
 
+## One-time migration when upgrading to Phase A.3
+
+Phase A.3 makes the agent the canonical UAK store (see [docs/SECURITY-ARCHITECTURE.md §11](SECURITY-ARCHITECTURE.md)). If you have an account that was bootstrapped *before* A.3 was enabled, the SDK's IndexedDB holds a `DeviceRecord` whose encrypted keyset was wrapped under the **old WebCrypto-generated UAK**. After upgrading, the agent serves a **new** UAK for the same email, the unwrap fails, and the SDK falls through to a fresh `setup_device` → IDP demands OTP on every login.
+
+To migrate cleanly, do all three:
+
+1. **Forget the agent's stored record.** Right-click the tray icon → **Accounts** → click each enrolled email to forget. Removes the agent's local UAK record.
+2. **Wipe the SDK's IndexedDB.** DevTools (`F12`) → **Application** → **Storage** → **IndexedDB** → expand `https://localhost:3000` → right-click `HawcxAuthDB` → **Delete database**. Drops the SDK's stale `DeviceRecord` blob.
+3. **(Optional) Server-side revoke.** If the IDP admin console shows a stale device record for the email, revoke it. Forces the IDP to rebuild trust against the new agent UAK on next sign-in.
+
+After these three steps, hard-refresh (`Ctrl+Shift+R`) and sign up / sign in fresh. The first sign-in for each email runs OTP once (because the IDP has never seen this UAK pubkey); subsequent sign-ins are no-OTP, single Hello.
+
+Net new users (anyone who first encounters the agent post-A.3) skip this migration entirely — there's no pre-existing IndexedDB UAK to conflict with.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -104,3 +118,5 @@ Get-Content "$env:APPDATA\Hawcx\agent\keys\*.key" -Encoding Byte -TotalCount 64 
 | `HAWCX_CONFIG_ID is not set` on agent startup | Set the env var in the same shell that launches `cargo tauri dev`. |
 | Welcome shows but says "no desktop agent" | Cert isn't trusted by Chrome. Run the `Import-Certificate` step in step 2 from an admin PowerShell. |
 | `EXCHANGE_FAILED: HTTP 404` from `/api/exchange` | `HAWCX_BASE_URL` should include the `/v1` suffix for the protocol API. The demo server strips `/v1` automatically before initializing the OAuth client. |
+| OTP fires on every login (Phase A.3) | The SDK's IndexedDB has a `DeviceRecord` from a pre-A.3 enrollment whose keyset can't be unwrapped with the agent's new UAK. See the **one-time migration** section above. |
+| Picker shows an account named `<email>+<configId>:uak` | Pre-fix `_emailFromKey` wrote the SDK's composite key into the agent's `email` field. Forget the malformed account from the tray and re-enroll on a current build. |

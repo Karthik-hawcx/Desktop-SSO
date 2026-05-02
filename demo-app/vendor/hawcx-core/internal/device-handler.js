@@ -129,7 +129,35 @@ export async function handleDeviceChallenge(challenge, config) {
         }
         const cryptoService = new NativeWebCryptoService();
         const peerPublicKey = await crypto.subtle.importKey("jwk", record.peerPublicKeyJWK, resolveDhImportParams(record.algorithmType), true, []);
-        const ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerPublicKey);
+
+        // Phase A.3 — when storage is remote, the UAK private key lives in
+        // the agent. Get ss_bits via uak_derive (Hello fires here) and
+        // import it as an HKDF CryptoKey so the rest of the existing derive
+        // chain (sk1 → decrypt combinedsalt → extract salt0 → sk0 → unwrap
+        // Ed25519) works unchanged. The sk0/sk2 fields in the response are
+        // unused on this path; we only need ss_bits.
+        let ss;
+        if (cryptoStorage.isRemote) {
+            // Salt arguments to uak_derive don't matter for this path —
+            // the SDK rederives sk0 locally with its own salt0 once it
+            // decrypts combinedsalt.
+            const dummySalt = new Uint8Array(32);
+            const derived = await cryptoStorage.deriveSk0Sk2(
+                uakKey,
+                record.peerPublicKeyJWK,
+                dummySalt,
+                dummySalt
+            );
+            ss = await crypto.subtle.importKey(
+                "raw",
+                derived.ss_bits,
+                { name: "HKDF" },
+                false,
+                ["deriveBits", "deriveKey"]
+            );
+        } else {
+            ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerPublicKey);
+        }
         const combinedprsBytes = fromBase64(record.combinedprs);
         const combinedprsHash = await crypto.subtle.digest("SHA-256", new Uint8Array(combinedprsBytes));
         const combinedprsHashBytes = new Uint8Array(combinedprsHash);

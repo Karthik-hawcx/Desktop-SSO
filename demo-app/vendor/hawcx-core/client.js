@@ -176,7 +176,11 @@ class HawcxAuthImpl {
                 this.logger.warn?.("[Client] Device record found but UAK keypair missing", { identifier });
                 return undefined;
             }
-            if (!uakPair.privateKey) {
+            // Phase A.3: when storage is remote, the UAK private key lives in
+            // the agent and `uakPair` is a placeholder handle, not a CryptoKey.
+            // The agent-backed derive path below replaces deriveSharedSecret.
+            const isRemote = !!this.cryptoStorage.isRemote;
+            if (!isRemote && !uakPair.privateKey) {
                 this.logger.warn?.("[Client] UAK keypair has null privateKey", {
                     identifier,
                 });
@@ -213,9 +217,23 @@ class HawcxAuthImpl {
             });
             const cryptoService = new NativeWebCryptoService();
             const peerPublicKey = await crypto.subtle.importKey("jwk", record.peerPublicKeyJWK, resolveDhImportParams(record.algorithmType), true, []);
-            const ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerPublicKey);
             const salt1 = fromBase64(record.salt1);
-            const sk2Bits = await cryptoService.deriveHKDFBits(ss, salt1, new TextEncoder().encode("Symmetrickey2"), 256);
+            let sk2Bits;
+            if (isRemote) {
+                // Get ss_bits from the agent (Hello fires on cache miss),
+                // then derive sk2Bits locally with the stored salt1.
+                const dummySalt = new Uint8Array(32);
+                const derived = await this.cryptoStorage.deriveSk0Sk2(uakKey, record.peerPublicKeyJWK, dummySalt, dummySalt);
+                const ssKey = await crypto.subtle.importKey("raw", derived.ss_bits, { name: "HKDF" }, false, ["deriveBits"]);
+                sk2Bits = await crypto.subtle.deriveBits(
+                    { name: "HKDF", hash: "SHA-256", salt: salt1, info: new TextEncoder().encode("Symmetrickey2") },
+                    ssKey,
+                    256
+                );
+            } else {
+                const ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerPublicKey);
+                sk2Bits = await cryptoService.deriveHKDFBits(ss, salt1, new TextEncoder().encode("Symmetrickey2"), 256);
+            }
             const sk2 = cryptoService.toBase64(new Uint8Array(sk2Bits));
             return {
                 keyset: record.keyset,
