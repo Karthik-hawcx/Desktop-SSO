@@ -327,6 +327,9 @@ pub fn handle_device_challenge(
     })
 }
 
+/// `(sk0, sk2, ss_bits)` triple returned by `derive_sk0_sk2`.
+pub type DeriveOutput = ([u8; 32], [u8; 32], [u8; 32]);
+
 /// Derive (sk0, sk2, ss_bits) from a UAK X25519 private key and a peer
 /// X25519 public key. Used by both `setup_device` (during initial DH) and
 /// the new `/v1/uak_derive` endpoint introduced in Phase A.3.
@@ -339,7 +342,7 @@ pub fn derive_sk0_sk2(
     peer_public: &[u8; 32],
     salt0: &[u8],
     salt1: &[u8],
-) -> Result<([u8; 32], [u8; 32], [u8; 32]), ZkaError> {
+) -> Result<DeriveOutput, ZkaError> {
     let uak_secret = X25519Secret::from(*uak_private);
     let peer = X25519Public::from(*peer_public);
     let ss = uak_secret.diffie_hellman(&peer);

@@ -47,13 +47,8 @@ pub struct LookupRequest {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum LookupResponse {
-    Found {
-        exists: bool,
-        public_jwk: X25519Jwk,
-    },
-    NotFound {
-        exists: bool,
-    },
+    Found { exists: bool, public_jwk: X25519Jwk },
+    NotFound { exists: bool },
 }
 
 #[derive(Debug, Deserialize)]
@@ -209,9 +204,8 @@ pub async fn derive_handler(
         .load_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("uak load failed: {e}")))?;
 
-    let (sk0, sk2, ss_bits) =
-        derive_sk0_sk2(&record.uak_secret, &peer_public, &salt0, &salt1)
-            .map_err(|e| AgentError::Internal(format!("derive failed: {e}")))?;
+    let (sk0, sk2, ss_bits) = derive_sk0_sk2(&record.uak_secret, &peer_public, &salt0, &salt1)
+        .map_err(|e| AgentError::Internal(format!("derive failed: {e}")))?;
 
     Ok(Json(DeriveResponse {
         sk0: URL_SAFE_NO_PAD.encode(sk0),
