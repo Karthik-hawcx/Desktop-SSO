@@ -52,6 +52,52 @@ const INFO_SYMMETRICKEY1: &[u8] = b"Symmetrickey1";
 /// it, which is current Chrome on Windows).
 pub const ALGORITHM_X25519: &str = "X25519+Ed25519+AES-GCM-256+HKDF-SHA256";
 
+/// X25519 public key in JWK OKP form (RFC 8037).
+/// `x` is base64url-no-padding-encoded 32-byte raw public key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct X25519Jwk {
+    pub kty: String,
+    pub crv: String,
+    pub x: String,
+}
+
+pub fn x25519_public_to_jwk(raw: &[u8; 32]) -> X25519Jwk {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    X25519Jwk {
+        kty: "OKP".into(),
+        crv: "X25519".into(),
+        x: URL_SAFE_NO_PAD.encode(raw),
+    }
+}
+
+pub fn x25519_public_from_jwk(jwk: &X25519Jwk) -> Result<[u8; 32], ZkaError> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    if jwk.kty != "OKP" {
+        return Err(ZkaError::Invalid(format!(
+            "expected JWK kty=OKP, got {}",
+            jwk.kty
+        )));
+    }
+    if jwk.crv != "X25519" {
+        return Err(ZkaError::Invalid(format!(
+            "expected JWK crv=X25519, got {}",
+            jwk.crv
+        )));
+    }
+    let bytes = URL_SAFE_NO_PAD
+        .decode(&jwk.x)
+        .map_err(|e| ZkaError::Invalid(format!("invalid base64url in JWK x field: {e}")))?;
+    if bytes.len() != 32 {
+        return Err(ZkaError::Invalid(format!(
+            "JWK x field must decode to 32 bytes, got {}",
+            bytes.len()
+        )));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Persisted record (DPAPI-encrypted blob on disk)
 // ---------------------------------------------------------------------------
@@ -439,6 +485,36 @@ mod tests {
             ALGORITHM_X25519,
         );
         assert!(matches!(result, Err(ZkaError::Invalid(_))));
+    }
+
+    #[test]
+    fn x25519_jwk_round_trip() {
+        let raw: [u8; 32] = [42u8; 32];
+        let jwk = super::x25519_public_to_jwk(&raw);
+        assert_eq!(jwk.kty, "OKP");
+        assert_eq!(jwk.crv, "X25519");
+        let back = super::x25519_public_from_jwk(&jwk).expect("decode");
+        assert_eq!(back, raw);
+    }
+
+    #[test]
+    fn x25519_jwk_rejects_wrong_kty() {
+        let bad = super::X25519Jwk {
+            kty: "EC".into(),
+            crv: "X25519".into(),
+            x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        assert!(super::x25519_public_from_jwk(&bad).is_err());
+    }
+
+    #[test]
+    fn x25519_jwk_rejects_wrong_crv() {
+        let bad = super::X25519Jwk {
+            kty: "OKP".into(),
+            crv: "Ed25519".into(),
+            x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        };
+        assert!(super::x25519_public_from_jwk(&bad).is_err());
     }
 
     #[test]
