@@ -55,6 +55,11 @@ pub async fn run(state: AppState) -> Result<(), ServerError> {
         )
         // Phase A.5 — multi-account picker for "Sign in with Hawcx".
         .route("/v1/list_accounts", get(handlers::list_accounts::handler))
+        // Phase A.3 — agent as canonical UAK store.
+        .route("/v1/uak_create", post(handlers::uak::create_handler))
+        .route("/v1/uak_lookup", post(handlers::uak::lookup_handler))
+        .route("/v1/uak_derive", post(handlers::uak::derive_handler))
+        .route("/v1/uak_delete", post(handlers::uak::delete_handler))
         .with_state(state)
         .layer(cors);
 
