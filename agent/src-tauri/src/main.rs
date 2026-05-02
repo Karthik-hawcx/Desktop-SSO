@@ -22,6 +22,7 @@ mod tls;
 mod tpm;
 mod wire;
 mod zka;
+mod zka_a4;
 
 use std::sync::{Arc, OnceLock};
 

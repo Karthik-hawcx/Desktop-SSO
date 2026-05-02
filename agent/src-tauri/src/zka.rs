@@ -225,6 +225,7 @@ pub fn derive_sk0_sk2(
 /// Output of `setup_device`. The first three fields are what the SDK
 /// forwards into the IDP's `request_challenge` action; `record` is what the
 /// agent persists.
+#[derive(Debug)]
 pub struct SetupOutcome {
     pub keyset_b64: String,
     pub hindex_b64: String,
@@ -234,6 +235,7 @@ pub struct SetupOutcome {
 
 /// Output of `handle_device_challenge`. Forwarded by the SDK as the
 /// `submit_signature` action.
+#[derive(Debug)]
 pub struct ChallengeOutcome {
     pub signature_b64: String,
     pub mapp_b64: String,
