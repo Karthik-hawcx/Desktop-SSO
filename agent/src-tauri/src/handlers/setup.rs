@@ -85,12 +85,35 @@ pub async fn setup_handler(
 }
 
 pub async fn challenge_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<ChallengeRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<ChallengeRequest>,
 ) -> Result<Json<ChallengeResponse>, AgentError> {
-    Err(AgentError::Internal(
-        "device_challenge_full not implemented yet".into(),
-    ))
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    // Hello gate (DPAPI fallback path; TpmKeyStore fires Hello during load).
+    if !state.key_store.is_hello_gated() {
+        let reason = format!("Sign in to Hawcx as {}", req.email);
+        biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
+            .await
+            .map_err(map_hello)?;
+    }
+
+    let record = state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+        .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
+
+    let outcome = crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
+        .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?;
+
+    Ok(Json(ChallengeResponse {
+        signature: outcome.signature_b64,
+        mapp: outcome.mapp_b64,
+    }))
 }
 
 fn map_hello(e: BiometricError) -> AgentError {
@@ -127,6 +150,64 @@ mod tests {
             },
             tmp,
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "fires Windows Hello via UserConsentVerifier; run manually with `cargo test -- --ignored`"]
+    async fn challenge_handler_signs_with_stored_ed25519() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        use ed25519_dalek::Verifier;
+
+        let (state, _tmp) = test_state();
+        let setup_resp = setup_handler(
+            State(state.clone()),
+            Json(SetupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+                algorithm: crate::zka::ALGORITHM_X25519.into(),
+            }),
+        )
+        .await
+        .unwrap();
+
+        let challenge_b64 = STANDARD.encode(b"server-issued-challenge");
+        let resp = challenge_handler(
+            State(state.clone()),
+            Json(ChallengeRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                challenge: challenge_b64.clone(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .expect("sign succeeds");
+
+        // Verify signature against pus extracted from keyset.
+        let keyset = STANDARD.decode(&setup_resp.0.keyset).unwrap();
+        let sk2 = STANDARD.decode(&setup_resp.0.sk2).unwrap();
+        let (iv2, ct) = keyset.split_at(12);
+        let plaintext = {
+            use aes_gcm::aead::{Aead, KeyInit, Payload};
+            use aes_gcm::{Aes256Gcm, Nonce};
+            let key: [u8; 32] = sk2.try_into().unwrap();
+            let cipher = Aes256Gcm::new(&key.into());
+            let nonce = Nonce::from_slice(iv2);
+            cipher
+                .decrypt(nonce, Payload { msg: ct, aad: &[] })
+                .unwrap()
+        };
+        let pus_raw: [u8; 32] = plaintext[..32].try_into().unwrap();
+        let verifying = ed25519_dalek::VerifyingKey::from_bytes(&pus_raw).unwrap();
+
+        let sig_bytes = STANDARD.decode(&resp.0.signature).unwrap();
+        let sig =
+            ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
+        let mut expected = STANDARD.decode(&challenge_b64).unwrap();
+        expected.extend_from_slice(b"example.com");
+        verifying.verify(&expected, &sig).expect("signature must verify");
     }
 
     #[tokio::test]
