@@ -228,10 +228,45 @@ fn map_hello(e: BiometricError) -> AgentError {
 }
 
 pub async fn delete_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<DeleteRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<DeleteRequest>,
 ) -> Result<Json<DeleteResponse>, AgentError> {
-    Err(AgentError::Internal("uak_delete not implemented yet".into()))
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    // Pre-check existence so the response carries a useful reason on miss.
+    let exists = state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+        .is_ok();
+    if !exists {
+        return Ok(Json(DeleteResponse {
+            deleted: false,
+            reason: Some("not_found".into()),
+        }));
+    }
+
+    state
+        .key_store
+        .delete_device_record(&req.config_id, &req.email)
+        .map_err(|e| AgentError::Internal(format!("uak delete failed: {e}")))?;
+
+    if let Some(handle) = state.app_handle.get() {
+        if let Err(e) = handle.emit("device-enrolled", ()) {
+            tracing::warn!(
+                error = %e,
+                "Failed to emit device-enrolled event after delete"
+            );
+        }
+    }
+
+    Ok(Json(DeleteResponse {
+        deleted: true,
+        reason: None,
+    }))
 }
 
 #[cfg(test)]
@@ -261,6 +296,60 @@ mod tests {
             },
             tmp,
         )
+    }
+
+    #[tokio::test]
+    async fn delete_removes_record() {
+        let (state, _tmp) = test_state();
+        let _ = create_handler(
+            State(state.clone()),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let resp = delete_handler(
+            State(state.clone()),
+            Json(DeleteRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .expect("delete");
+        assert!(resp.0.deleted);
+        let lookup = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        match lookup.0 {
+            LookupResponse::NotFound { .. } => {}
+            LookupResponse::Found { .. } => panic!("record should be gone"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_email_reports_not_found() {
+        let (state, _tmp) = test_state();
+        let resp = delete_handler(
+            State(state),
+            Json(DeleteRequest {
+                config_id: "tenant-A".into(),
+                email: "ghost@example.com".into(),
+            }),
+        )
+        .await
+        .expect("delete");
+        assert!(!resp.0.deleted);
+        assert_eq!(resp.0.reason.as_deref(), Some("not_found"));
     }
 
     #[tokio::test]
