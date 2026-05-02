@@ -11,14 +11,20 @@
 
 use axum::extract::State;
 use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
 
+use crate::biometric::{self, BiometricError};
 use crate::error::AgentError;
 use crate::state::AppState;
-use crate::zka::{x25519_public_to_jwk, DeviceRecord, X25519Jwk, ALGORITHM_X25519};
+use crate::zka::{
+    derive_sk0_sk2, x25519_public_from_jwk, x25519_public_to_jwk, DeviceRecord, X25519Jwk,
+    ALGORITHM_X25519,
+};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateRequest {
@@ -170,10 +176,55 @@ pub async fn lookup_handler(
 }
 
 pub async fn derive_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<DeriveRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<DeriveRequest>,
 ) -> Result<Json<DeriveResponse>, AgentError> {
-    Err(AgentError::Internal("uak_derive not implemented yet".into()))
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    let salt0 = URL_SAFE_NO_PAD
+        .decode(&req.salt0)
+        .map_err(|e| AgentError::BadRequest(format!("salt0 base64url decode: {e}")))?;
+    let salt1 = URL_SAFE_NO_PAD
+        .decode(&req.salt1)
+        .map_err(|e| AgentError::BadRequest(format!("salt1 base64url decode: {e}")))?;
+
+    let peer_public = x25519_public_from_jwk(&req.peer_public_jwk)
+        .map_err(|e| AgentError::BadRequest(format!("peer_public_jwk: {e}")))?;
+
+    // TpmKeyStore::load_device_record fires Hello cryptographically. For
+    // DPAPI fallback (non-TPM machines) run an explicit presence gate.
+    if !state.key_store.is_hello_gated() {
+        let reason = format!("Sign in to Hawcx as {}", req.email);
+        biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
+            .await
+            .map_err(map_hello)?;
+    }
+
+    let record = state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+        .map_err(|e| AgentError::Internal(format!("uak load failed: {e}")))?;
+
+    let (sk0, sk2, ss_bits) =
+        derive_sk0_sk2(&record.uak_secret, &peer_public, &salt0, &salt1)
+            .map_err(|e| AgentError::Internal(format!("derive failed: {e}")))?;
+
+    Ok(Json(DeriveResponse {
+        sk0: URL_SAFE_NO_PAD.encode(sk0),
+        sk2: URL_SAFE_NO_PAD.encode(sk2),
+        ss_bits: URL_SAFE_NO_PAD.encode(ss_bits),
+    }))
+}
+
+fn map_hello(e: BiometricError) -> AgentError {
+    match e {
+        BiometricError::Canceled => AgentError::HelloDeclined,
+        other => AgentError::HelloUnavailable(other.to_string()),
+    }
 }
 
 pub async fn delete_handler(
@@ -210,6 +261,65 @@ mod tests {
             },
             tmp,
         )
+    }
+
+    #[tokio::test]
+    async fn derive_matches_webcrypto_reference() {
+        // Loads tests/fixtures/uak_derive_reference.json and asserts the
+        // agent's derive_handler produces byte-identical sk0/sk2/ss_bits.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/uak_derive_reference.json"
+        ))
+        .expect("fixture parse");
+
+        let uak_private = hex::decode(fixture["uak_private_hex"].as_str().unwrap()).unwrap();
+        let peer_public = hex::decode(fixture["peer_public_hex"].as_str().unwrap()).unwrap();
+        let salt0 = hex::decode(fixture["salt0_hex"].as_str().unwrap()).unwrap();
+        let salt1 = hex::decode(fixture["salt1_hex"].as_str().unwrap()).unwrap();
+        let expected_sk0 = hex::decode(fixture["sk0_hex"].as_str().unwrap()).unwrap();
+        let expected_sk2 = hex::decode(fixture["sk2_hex"].as_str().unwrap()).unwrap();
+        let expected_ss = hex::decode(fixture["ss_bits_hex"].as_str().unwrap()).unwrap();
+
+        let (state, _tmp) = test_state();
+        let mut uak_arr = [0u8; 32];
+        uak_arr.copy_from_slice(&uak_private);
+        let record = crate::zka::DeviceRecord {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            uak_secret: uak_arr,
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            enrolled_at_ms: 0,
+            expires_at_ms: 0,
+        };
+        state
+            .key_store
+            .save_device_record("tenant-A", "alice@example.com", &record)
+            .unwrap();
+
+        let mut peer_arr = [0u8; 32];
+        peer_arr.copy_from_slice(&peer_public);
+        let req = DeriveRequest {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            peer_public_jwk: crate::zka::x25519_public_to_jwk(&peer_arr),
+            salt0: URL_SAFE_NO_PAD.encode(&salt0),
+            salt1: URL_SAFE_NO_PAD.encode(&salt1),
+        };
+
+        let resp = derive_handler(State(state), Json(req))
+            .await
+            .expect("derive succeeds");
+
+        let sk0 = URL_SAFE_NO_PAD.decode(&resp.0.sk0).unwrap();
+        let sk2 = URL_SAFE_NO_PAD.decode(&resp.0.sk2).unwrap();
+        let ss = URL_SAFE_NO_PAD.decode(&resp.0.ss_bits).unwrap();
+
+        assert_eq!(sk0, expected_sk0, "sk0 byte-equality with WebCrypto");
+        assert_eq!(sk2, expected_sk2, "sk2 byte-equality with WebCrypto");
+        assert_eq!(ss, expected_ss, "ss_bits byte-equality with WebCrypto");
     }
 
     #[tokio::test]
