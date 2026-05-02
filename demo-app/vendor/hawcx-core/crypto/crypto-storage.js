@@ -342,19 +342,13 @@ export class RemoteCryptoStorage {
             await this._localForDeviceRecord.clearAllForIdentifier(identifier, configId);
         }
         const cfg = configId ?? this.configId;
-        // Construct the same composite key that create/lookup paths use,
-        // matching `buildUakKey` from internal/device-handler.js
-        // (`<normalizedUser>+<configId>:uak`). Without this, the agent
-        // stored under that composite key but the delete call would send
-        // the bare identifier and the agent would silently return
-        // not_found, leaking the UAK record on sign-out.
-        const normalizedIdentifier = String(identifier).trim().toLowerCase();
-        const compositeKey = `${normalizedIdentifier}+${cfg}:uak`;
+        // _emailFromKey on a bare identifier returns it unchanged (no "+"
+        // and no ":uak" suffix), so the agent receives the actual email —
+        // matching what create/lookup/derive store under via the SDK's
+        // composite key path.
+        const email = this._emailFromKey(String(identifier).trim().toLowerCase());
         try {
-            await this._post("/v1/uak_delete", {
-                config_id: cfg,
-                email: compositeKey,
-            });
+            await this._post("/v1/uak_delete", { config_id: cfg, email });
         } catch (e) {
             console.warn("[RemoteCryptoStorage] uak_delete during clearAllForIdentifier failed:", e);
         }
@@ -374,7 +368,20 @@ export class RemoteCryptoStorage {
     }
 
     _emailFromKey(key) {
-        return String(key);
+        // Phase A.3 — the SDK passes a composite key like
+        // `${user}+${configId}:uak` (from buildUakKey in device-handler.js).
+        // The agent's request body has separate config_id and email fields,
+        // so we extract just the user portion. Otherwise the agent stores
+        // the entire composite as the "email" and it shows up in the
+        // picker as `alice+abc...:uak`.
+        //
+        // Emails can contain "+" (e.g. "selva+1@hawcx.com"), so we split
+        // from the END. The last "+" separates email from configId.
+        const s = String(key);
+        const noSuffix = s.endsWith(":uak") ? s.slice(0, -4) : s;
+        const lastPlus = noSuffix.lastIndexOf("+");
+        if (lastPlus === -1) return noSuffix;
+        return noSuffix.slice(0, lastPlus);
     }
 
     async _post(path, body) {

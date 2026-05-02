@@ -127,19 +127,22 @@ export async function generateZkpMaterials(userid, domain, cryptoStorage) {
             derived.sk2.byteOffset,
             derived.sk2.byteOffset + derived.sk2.byteLength
         );
+        // Mirror local deriveHKDFKey usages exactly: cryptoService.wrapKey
+        // calls crypto.subtle.wrapKey natively, which requires "wrapKey" in
+        // the wrapping key's usages (not just "encrypt"). Same for unwrap.
         sk0 = await crypto.subtle.importKey(
             "raw",
             derived.sk0,
             { name: "AES-GCM", length: 256 },
             false,
-            ["encrypt", "decrypt"]
+            ["wrapKey", "unwrapKey", "encrypt", "decrypt"]
         );
         sk2 = await crypto.subtle.importKey(
             "raw",
             derived.sk2,
             { name: "AES-GCM", length: 256 },
             false,
-            ["encrypt", "decrypt"]
+            ["wrapKey", "unwrapKey", "encrypt", "decrypt"]
         );
         // ss as HKDF CryptoKey — needed by the unconditional sk1 derive at
         // line ~163 (cryptoService.deriveHKDFKey(ss, …)) and by the local
