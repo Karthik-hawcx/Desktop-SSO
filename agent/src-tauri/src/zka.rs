@@ -36,6 +36,29 @@ const INFO_SYMMETRICKEY0: &[u8] = b"Symmetrickey0";
 /// future P-256 ECDH support can coexist alongside X25519.
 pub const ALGORITHM_X25519: &str = "X25519+Ed25519+AES-GCM-256+HKDF-SHA256";
 
+/// Phase A.3.1 — agent-controlled inputs to the dfp hash. The version
+/// suffix on `DFP_AGENT_BUI` lets future agent releases force re-enrollment
+/// (by bumping `@N`) without changing the algorithm itself. The IDP never
+/// reads these values; they hash into the opaque hindex.
+pub const DFP_AGENT_BUI: &[u8] = b"com.hawcx.desktop-agent@1";
+pub const DFP_AGENT_OS_TYPE: &[u8] = b"Windows";
+
+/// Compute dfp = SHA-256(hds || DFP_AGENT_BUI || DFP_AGENT_OS_TYPE).
+/// Mirrors the web SDK's `generateDeviceFingerprint(hds, bui, osType)`
+/// and the iOS SDK's `HawcxV1Crypto.computeDFP(hds, bundleId, osType)` —
+/// the IDP doesn't recompute, it only hashes the resulting hindex into
+/// h2index for DB lookup, so byte-exact match with web/mobile is not
+/// required. Only internal stability across this device's setup_device
+/// and re-login replay matters.
+pub fn compute_dfp(hds: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(hds);
+    h.update(DFP_AGENT_BUI);
+    h.update(DFP_AGENT_OS_TYPE);
+    h.finalize().into()
+}
+
 /// X25519 public key in JWK OKP form (RFC 8037).
 /// `x` is base64url-no-padding-encoded 32-byte raw public key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +209,27 @@ mod tests {
             x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         };
         assert!(x25519_public_from_jwk(&bad).is_err());
+    }
+
+    #[test]
+    fn compute_dfp_is_deterministic_for_fixed_hds() {
+        let hds = [0x42u8; 32];
+        let a = super::compute_dfp(&hds);
+        let b = super::compute_dfp(&hds);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 32);
+    }
+
+    #[test]
+    fn compute_dfp_changes_with_hds() {
+        let mut hds_a = [0x42u8; 32];
+        let hds_b = [0x43u8; 32];
+        let a = super::compute_dfp(&hds_a);
+        let b = super::compute_dfp(&hds_b);
+        assert_ne!(a, b);
+        hds_a[0] = 0x43;
+        let c = super::compute_dfp(&hds_a);
+        assert_ne!(a, c);
     }
 
     #[test]
