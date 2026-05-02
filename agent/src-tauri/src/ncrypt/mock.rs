@@ -142,10 +142,13 @@ mod tests {
             #[cfg(windows)]
             EphemeralSecretInner::Real(_) => unreachable!("mock backend never returns real"),
         };
-        let uak_pub_encoded = EncodedPoint::from_bytes(&uak_pub).unwrap();
+        let uak_pub_encoded = EncodedPoint::from_bytes(uak_pub).unwrap();
         let uak_pub_key: PublicKey =
             Option::from(PublicKey::from_encoded_point(&uak_pub_encoded)).unwrap();
-        let ss_peer = diffie_hellman(peer_secret_inner.to_nonzero_scalar(), uak_pub_key.as_affine());
+        let ss_peer = diffie_hellman(
+            peer_secret_inner.to_nonzero_scalar(),
+            uak_pub_key.as_affine(),
+        );
 
         assert_eq!(&ss_uak[..], ss_peer.raw_secret_bytes().as_slice());
     }

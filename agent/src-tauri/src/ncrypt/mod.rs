@@ -81,8 +81,13 @@ pub(crate) enum UakHandleInner {
 pub struct EphemeralSecret(#[allow(dead_code)] pub(crate) EphemeralSecretInner);
 
 pub(crate) enum EphemeralSecretInner {
+    /// Held briefly so the backend's caller can drop the secret. The field
+    /// itself is never read post-drop — its presence enforces that the
+    /// secret outlives the matching public key on the wire.
     #[cfg(windows)]
+    #[allow(dead_code)]
     Real(p256::SecretKey),
+    #[allow(dead_code)]
     Mock(p256::SecretKey),
 }
 

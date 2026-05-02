@@ -161,7 +161,7 @@ pub fn setup_device(
         config_id: config_id.into(),
         email: user_id.into(),
         algorithm_type: ALGORITHM_ED25519.into(),
-        salt0: [0u8; 32], // overwritten below
+        salt0: [0u8; 32],                   // overwritten below
         tpm_key_handle_name: String::new(), // overwritten below
         uak_secret: [0u8; 32],
         peer_public: peer_public_sec1.to_vec(),

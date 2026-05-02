@@ -52,10 +52,16 @@ pub async fn setup_handler(
         return Err(AgentError::BadRequest("config_id is required".into()));
     }
 
+    let path_label = if state.config.tpm_resident_uak {
+        "A.4 (TPM-resident UAK via NCrypt P-256)"
+    } else {
+        "A.3.1 (in-memory X25519 UAK)"
+    };
     tracing::info!(
         email = %req.email,
         config_id = %req.config_id,
-        "Running A.3.1 setup_device"
+        path = %path_label,
+        "Running setup_device"
     );
 
     // Spec §4.4: enrollment must be presence-gated. TpmKeyStore fires Hello
@@ -70,8 +76,19 @@ pub async fn setup_handler(
             .map_err(map_hello)?;
     }
 
-    let outcome = crate::zka::setup_device(&req.config_id, &req.email, &req.domain, &req.algorithm)
-        .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?;
+    let outcome = if state.config.tpm_resident_uak {
+        crate::zka_a4::setup_device(
+            crate::ncrypt::default_backend(),
+            &req.config_id,
+            &req.email,
+            &req.domain,
+            &req.algorithm,
+        )
+        .map_err(map_zka_setup)?
+    } else {
+        crate::zka::setup_device(&req.config_id, &req.email, &req.domain, &req.algorithm)
+            .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?
+    };
 
     state
         .key_store
@@ -114,8 +131,22 @@ pub async fn challenge_handler(
         .load_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
 
-    let outcome = crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
-        .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?;
+    // Dispatch on record shape. A.4 records carry tpm_key_handle_name;
+    // A.3.1 records have it empty. This makes the choice independent of
+    // the current toggle, so flipping HAWCX_TPM_RESIDENT_UAK back to off
+    // doesn't break already-enrolled A.4 accounts.
+    let outcome = if !record.tpm_key_handle_name.is_empty() {
+        crate::zka_a4::handle_device_challenge(
+            crate::ncrypt::default_backend(),
+            &record,
+            &req.challenge,
+            &req.domain,
+        )
+        .map_err(map_zka_setup)?
+    } else {
+        crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
+            .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?
+    };
 
     Ok(Json(ChallengeResponse {
         signature: outcome.signature_b64,
@@ -127,6 +158,19 @@ fn map_hello(e: BiometricError) -> AgentError {
     match e {
         BiometricError::Canceled => AgentError::HelloDeclined,
         other => AgentError::HelloUnavailable(other.to_string()),
+    }
+}
+
+/// Maps `ZkaError` from the A.4 path. The `Tpm` variant carries an
+/// NCryptError stringified — if it contains the TPM-required signal, surface
+/// it as the typed `AgentError::TpmRequired` so the SDK fork's existing
+/// fallback to A.3 hybrid kicks in. Other errors become 500.
+fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
+    match &e {
+        crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
+            AgentError::TpmRequired
+        }
+        _ => AgentError::Internal(format!("zka_a4 op failed: {e}")),
     }
 }
 

@@ -351,9 +351,27 @@ fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash:
     };
     let cfg = matched.config_id.clone();
     let email = matched.email.clone();
+
+    // Phase A.4 — capture the TPM key name (if this is an A.4 record) so
+    // we can wipe the NCrypt-resident UAK alongside the encrypted blob.
+    let tpm_name = state
+        .key_store
+        .load_device_record(&cfg, &email)
+        .map(|r| r.tpm_key_handle_name)
+        .unwrap_or_default();
+
     match state.key_store.delete_device_record(&cfg, &email) {
         Ok(()) => {
             info!(email = %email, config_id = %cfg, "Device record deleted via tray Forget");
+            if !tpm_name.is_empty() {
+                if let Err(e) = state.key_store.delete_tpm_key(&tpm_name) {
+                    tracing::warn!(
+                        error = %e,
+                        name = %tpm_name,
+                        "delete_tpm_key failed during tray Forget; TPM key may remain"
+                    );
+                }
+            }
             notify(
                 app,
                 "Hawcx Agent — Forgot device",

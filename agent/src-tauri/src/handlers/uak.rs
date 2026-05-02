@@ -275,21 +275,38 @@ pub async fn delete_handler(
     }
 
     // Pre-check existence so the response carries a useful reason on miss.
-    let exists = state
+    // Capture the TPM key name (if any) before deletion so we can wipe the
+    // NCrypt-resident UAK after the on-disk record is gone (Phase A.4).
+    let tpm_name = match state
         .key_store
         .load_device_record(&req.config_id, &req.email)
-        .is_ok();
-    if !exists {
-        return Ok(Json(DeleteResponse {
-            deleted: false,
-            reason: Some("not_found".into()),
-        }));
-    }
+    {
+        Ok(record) => record.tpm_key_handle_name,
+        Err(_) => {
+            return Ok(Json(DeleteResponse {
+                deleted: false,
+                reason: Some("not_found".into()),
+            }));
+        }
+    };
 
     state
         .key_store
         .delete_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("uak delete failed: {e}")))?;
+
+    if !tpm_name.is_empty() {
+        if let Err(e) = state.key_store.delete_tpm_key(&tpm_name) {
+            // Don't propagate: the on-disk record is already gone. Log and
+            // continue so the user's "Forget" action completes even if the
+            // TPM key delete failed (TPM may be locked or unavailable).
+            tracing::warn!(
+                error = %e,
+                name = %tpm_name,
+                "delete_tpm_key failed; on-disk record gone but TPM key may remain"
+            );
+        }
+    }
 
     if let Some(handle) = state.app_handle.get() {
         if let Err(e) = handle.emit("device-enrolled", ()) {

@@ -11,13 +11,13 @@
 // Hello cache would suppress an additional NCrypt prompt is out of scope for
 // PR 1 (per spec §15); revisit if we want defense-in-depth.
 
-use windows::core::{PCWSTR, HSTRING};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Security::Cryptography::{
-    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptDeriveKey, NCryptExportKey,
-    NCryptFinalizeKey, NCryptFreeObject, NCryptImportKey, NCryptOpenKey,
-    NCryptOpenStorageProvider, NCryptSecretAgreement, BCRYPT_ECCPUBLIC_BLOB,
-    BCRYPT_ECDH_P256_ALGORITHM, CERT_KEY_SPEC, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_FLAGS,
-    NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE,
+    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptDeriveKey, NCryptExportKey, NCryptFinalizeKey,
+    NCryptFreeObject, NCryptImportKey, NCryptOpenKey, NCryptOpenStorageProvider,
+    NCryptSecretAgreement, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDH_P256_ALGORITHM, CERT_KEY_SPEC,
+    MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_FLAGS, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE,
+    NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE,
 };
 
 use zeroize::Zeroizing;
@@ -120,7 +120,7 @@ impl NCryptBackend for RealBackend {
                     CERT_KEY_SPEC(0),
                     NCRYPT_FLAGS(0),
                 )
-                    .map_err(|e| map_err(e.code().0, "NCryptOpenKey(existing)"))?;
+                .map_err(|e| map_err(e.code().0, "NCryptOpenKey(existing)"))?;
             },
             Err(e) => {
                 unsafe {
@@ -143,12 +143,12 @@ impl NCryptBackend for RealBackend {
         let mut key = NCRYPT_KEY_HANDLE::default();
         let res = unsafe {
             NCryptOpenKey(
-                    prov,
-                    &mut key,
-                    PCWSTR(name_h.as_ptr()),
-                    CERT_KEY_SPEC(0),
-                    NCRYPT_FLAGS(0),
-                )
+                prov,
+                &mut key,
+                PCWSTR(name_h.as_ptr()),
+                CERT_KEY_SPEC(0),
+                NCRYPT_FLAGS(0),
+            )
         };
         unsafe {
             let _ = NCryptFreeObject(NCRYPT_HANDLE(prov.0 as _));
@@ -316,12 +316,12 @@ impl NCryptBackend for RealBackend {
         let mut key = NCRYPT_KEY_HANDLE::default();
         let opened = unsafe {
             NCryptOpenKey(
-                    prov,
-                    &mut key,
-                    PCWSTR(name_h.as_ptr()),
-                    CERT_KEY_SPEC(0),
-                    NCRYPT_FLAGS(0),
-                )
+                prov,
+                &mut key,
+                PCWSTR(name_h.as_ptr()),
+                CERT_KEY_SPEC(0),
+                NCRYPT_FLAGS(0),
+            )
         };
         match opened {
             Ok(()) => {
@@ -362,10 +362,7 @@ impl NCryptBackend for RealBackend {
         }
         let mut pub_out = [0u8; 65];
         pub_out.copy_from_slice(bytes);
-        Ok((
-            EphemeralSecret(EphemeralSecretInner::Real(secret)),
-            pub_out,
-        ))
+        Ok((EphemeralSecret(EphemeralSecretInner::Real(secret)), pub_out))
     }
 }
 
@@ -390,7 +387,7 @@ mod tests {
         use p256::ecdh::diffie_hellman;
         use p256::elliptic_curve::sec1::FromEncodedPoint;
         use p256::{EncodedPoint, PublicKey};
-        let pub_a_encoded = EncodedPoint::from_bytes(&pub_a).unwrap();
+        let pub_a_encoded = EncodedPoint::from_bytes(pub_a).unwrap();
         let pub_a_key: PublicKey =
             Option::from(PublicKey::from_encoded_point(&pub_a_encoded)).unwrap();
         let peer_secret_inner = match peer_secret.0 {
