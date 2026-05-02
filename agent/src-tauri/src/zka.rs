@@ -123,8 +123,10 @@ pub struct DeviceRecord {
     pub email: String,
     /// `X25519+Ed25519+AES-GCM-256+HKDF-SHA256`
     pub algorithm_type: String,
-    /// 32-byte X25519 secret half of the UAK. The "user app key" is the
-    /// device's stable DH identity.
+
+    // --- A.3 (deprecated, kept for dark-merge window) -----------------------
+    /// 32-byte X25519 secret half of the UAK. Used by the deprecated
+    /// `/v1/uak_derive` path. Cleanup PR (post-flip) drops this field.
     #[zeroize(skip)]
     pub uak_secret: [u8; 32],
     /// Pre-A.3 peer DH public key. Zero-filled for A.3 records.
@@ -134,6 +136,26 @@ pub struct DeviceRecord {
     pub combinedprs: Vec<u8>,
     /// Pre-A.3 IV. Zero-filled for A.3 records.
     pub iv0: [u8; 12],
+
+    // --- A.3.1 (new) --------------------------------------------------------
+    /// Ed25519 32-byte private key used to sign IDP challenges. Wrapped at
+    /// rest by TpmKeyStore; lives in process RAM only briefly during a
+    /// challenge_handler call.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub ed25519_secret: [u8; 32],
+    /// IDP-replay material. NON-SECRET — sent to the IDP on every login.
+    /// Stored in plaintext .meta sidecar (see storage.rs).
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub keyset_b64: String,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub hindex_b64: String,
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub sk2_b64: String,
+
     /// Unix-millis enrollment time.
     pub enrolled_at_ms: i64,
     /// Unix-millis expiry (default: enrollment + 30 days).
@@ -209,6 +231,49 @@ mod tests {
             x: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         };
         assert!(x25519_public_from_jwk(&bad).is_err());
+    }
+
+    #[test]
+    fn device_record_supports_a3_1_fields() {
+        let r = super::DeviceRecord {
+            config_id: "cfg".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: super::ALGORITHM_X25519.into(),
+            uak_secret: [0u8; 32],
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [7u8; 32],
+            keyset_b64: "AAA".into(),
+            hindex_b64: "BBB".into(),
+            sk2_b64: "CCC".into(),
+            enrolled_at_ms: 1000,
+            expires_at_ms: 2000,
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        let back: super::DeviceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ed25519_secret, [7u8; 32]);
+        assert_eq!(back.keyset_b64, "AAA");
+    }
+
+    #[test]
+    fn device_record_legacy_json_deserializes_with_default_a3_1_fields() {
+        let legacy = r#"{
+            "config_id": "cfg",
+            "email": "alice@example.com",
+            "algorithm_type": "X25519+Ed25519+AES-GCM-256+HKDF-SHA256",
+            "uak_secret": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31],
+            "peer_public": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+            "combinedprs": [],
+            "iv0": [0,0,0,0,0,0,0,0,0,0,0,0],
+            "enrolled_at_ms": 1000,
+            "expires_at_ms": 2000
+        }"#;
+        let r: super::DeviceRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(r.ed25519_secret, [0u8; 32]);
+        assert!(r.keyset_b64.is_empty());
+        assert!(r.hindex_b64.is_empty());
+        assert!(r.sk2_b64.is_empty());
     }
 
     #[test]

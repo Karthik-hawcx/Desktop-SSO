@@ -546,6 +546,10 @@ mod tests {
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
             iv0: [0u8; 12],
+            ed25519_secret: [0u8; 32],
+            keyset_b64: String::new(),
+            hindex_b64: String::new(),
+            sk2_b64: String::new(),
             enrolled_at_ms: now_ms,
             expires_at_ms: 0,
         }
