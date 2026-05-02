@@ -375,10 +375,15 @@ export class RemoteCryptoStorage {
         // the entire composite as the "email" and it shows up in the
         // picker as `alice+abc...:uak`.
         //
-        // Emails can contain "+" (e.g. "selva+1@hawcx.com"), so we split
-        // from the END. The last "+" separates email from configId.
+        // Emails can contain "+" (e.g. "selva+1@hawcx.com"). The composite
+        // produced by buildUakKey ALWAYS ends with `:uak`, so use that as
+        // the disambiguator: only strip-and-split when the input has the
+        // ":uak" suffix. A bare identifier (no suffix) is returned as-is
+        // even when it contains "+", so plus-addressed emails round-trip
+        // unchanged through clearAllForIdentifier.
         const s = String(key);
-        const noSuffix = s.endsWith(":uak") ? s.slice(0, -4) : s;
+        if (!s.endsWith(":uak")) return s;
+        const noSuffix = s.slice(0, -4);
         const lastPlus = noSuffix.lastIndexOf("+");
         if (lastPlus === -1) return noSuffix;
         return noSuffix.slice(0, lastPlus);
