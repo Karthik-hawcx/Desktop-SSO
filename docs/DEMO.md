@@ -107,6 +107,26 @@ After these three steps, hard-refresh (`Ctrl+Shift+R`) and sign up / sign in fre
 
 Net new users (anyone who first encounters the agent post-A.3) skip this migration entirely — there's no pre-existing IndexedDB UAK to conflict with.
 
+## One-time migration when upgrading to Phase A.4
+
+Phase A.4 moves the User App Key into the Windows TPM via NCrypt. The agent bumps the device fingerprint suffix from `bui = "com.hawcx.desktop-agent@1"` to `@2`, which makes A.3.1 records cryptographically incompatible with the IDP's stored `h2index` row for the same `(config_id, email)` pair. **Once an agent build with `@2` runs against an account, that account must be re-enrolled.**
+
+This is intentional, by the version-rotation mechanism A.3.1 set up exactly for this case. The agent itself doesn't show a "needs re-enrollment" UI; instead:
+
+1. **Forget any A.3.1 entries from the picker.** Right-click the tray icon → **Accounts** → forget each entry. Records that fail to load (post-`@2`) silently drop out of `list_accounts`, so this step is mostly a tidy-up.
+2. **Sign in fresh.** Enter the email; the demo runs a fresh OTP and the agent enrolls under A.4. New record gets a `tpm_key_handle_name` and a TPM-resident UAK. Subsequent sign-ins re-derive SS via `NCryptSecretAgreement` against that key.
+
+To verify the new key landed:
+
+```powershell
+certutil -store -user "Microsoft Platform Crypto Provider"
+# Look for an entry named "hawcx-uak-<sha256-hex>"
+```
+
+Phase A.4 enrollment requires Windows TPM 2.0. On TPM-less Windows boxes (rare on Win11 hardware), the agent returns `502 TPM_REQUIRED` from `/v1/setup_device_full` and the SDK fork's existing fallback to the A.3 hybrid path takes over — the user sees an OTP-based sign-in via the legacy path. Toggle off in that environment by leaving `HAWCX_TPM_RESIDENT_UAK` unset (the default).
+
+To leave the A.4 path off entirely (revert to A.3.1 behavior for new enrollments without rolling back the binary), unset the env var. Records already enrolled under A.4 keep working at challenge time regardless — the dispatch is on record shape, not the toggle.
+
 ## Troubleshooting
 
 | Symptom | Fix |
