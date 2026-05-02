@@ -333,7 +333,7 @@ if (ENABLE_AGENT_CRYPTO_HOOKS) {
 // the local agent over loopback. Default false until live-staging green
 // (see docs/superpowers/specs/2026-05-01-phase-a3-cryptostorage-proxy-design.md
 // §11). When false, SDK uses the original IndexedDB-backed CryptoStorage.
-const ENABLE_AGENT_CRYPTOSTORAGE = false;
+const ENABLE_AGENT_CRYPTOSTORAGE = true;
 
 let cryptoStorage = undefined;
 if (ENABLE_AGENT_CRYPTOSTORAGE) {
