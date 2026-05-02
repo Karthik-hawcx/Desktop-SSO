@@ -24,6 +24,8 @@ pub async fn handler() -> Json<HealthResponse> {
             "uak_lookup",
             "uak_derive",
             "uak_delete",
+            "setup_device_full",
+            "device_challenge_full",
         ],
     })
 }
