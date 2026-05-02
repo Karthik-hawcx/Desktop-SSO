@@ -214,11 +214,27 @@ const presence = HawcxDesktopPresence.create();
 // over loopback. createCryptoStorage falls back to the original IndexedDB-
 // backed CryptoStorage when the agent is unreachable (e.g. on macOS, on a
 // Windows box without the agent installed, or while the agent is offline).
+//
+// Phase A.3.1 — when true, the SDK fork's RemoteCryptoStorage exposes
+// executeSetup / executeChallenge / loadCachedCredentials, and the SDK
+// runs the agent-driven full byte-exact path. When false (dark-merge
+// default), the methods are stripped off the instance after construction
+// and the SDK falls back to the Phase A.3 hybrid path.
+const ENABLE_AGENT_FULL_BYTEEXACT = false;
+
 const { createCryptoStorage } = await import('/vendor/hawcx-core/crypto/crypto-storage.js');
 const cryptoStorage = await createCryptoStorage({
   agentBaseUrl: 'https://127.0.0.1:4443',
   configId: window.__HAWCX_CONFIG_ID__,
 });
+
+if (cryptoStorage && cryptoStorage.isRemote && !ENABLE_AGENT_FULL_BYTEEXACT) {
+  // Strip A.3.1 methods so the SDK fork's `typeof === "function"` checks
+  // skip the new branches and the legacy A.3 hybrid path runs.
+  delete cryptoStorage.executeSetup;
+  delete cryptoStorage.executeChallenge;
+  delete cryptoStorage.loadCachedCredentials;
+}
 
 const auth = createHawcxAuth({
   configId: window.__HAWCX_CONFIG_ID__,
