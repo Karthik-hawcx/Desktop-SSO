@@ -95,25 +95,34 @@ fn main() {
         },
     };
 
-    // Phase A.4 — install the NCrypt backend before any handler runs. On a
-    // TPM 2.0 box, the real backend wraps the Microsoft Platform Crypto
-    // Provider. On TPM-less Windows we install the mock so the agent boots,
-    // and setup_handler returns 502 TPM_REQUIRED when the toggle is on
-    // (the SDK fork's existing fallback to the A.3 hybrid path takes over).
-    let ncrypt_backend: Arc<dyn ncrypt::NCryptBackend> = match ncrypt::real::RealBackend::new() {
+    // Phase A.4 — install the NCrypt backend if a TPM is available.
+    // On a TPM 2.0 box, the real backend wraps the Microsoft Platform
+    // Crypto Provider. On TPM-less Windows we leave the OnceLock unset;
+    // `ncrypt::is_available()` returns false and handlers return
+    // `502 TPM_REQUIRED` when the operator set `HAWCX_TPM_RESIDENT_UAK`
+    // on a box that can't support it.
+    //
+    // (An earlier revision installed a MockBackend fallback here. That
+    // silently succeeded at enrollment and broke at challenge time on
+    // the next agent restart — fixed by leaving the slot empty so the
+    // failure is loud and typed at the right boundary.)
+    match ncrypt::real::RealBackend::new() {
         Ok(b) => {
             info!("Phase A.4 NCrypt RealBackend installed (TPM-resident UAK available)");
-            Arc::new(b)
+            ncrypt::install_default(Arc::new(b));
         }
-        Err(e) => {
+        Err(e) if cfg.tpm_resident_uak => {
             tracing::warn!(
                 error = %e,
-                "Phase A.4 NCrypt RealBackend unavailable; installing MockBackend fallback"
+                "HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — \
+                 /v1/setup_device_full will return 502 TPM_REQUIRED. \
+                 Unset HAWCX_TPM_RESIDENT_UAK to enroll via the A.3.1 path."
             );
-            Arc::new(ncrypt::mock::MockBackend::new())
         }
-    };
-    ncrypt::install_default(ncrypt_backend);
+        Err(e) => {
+            info!(error = %e, "NCrypt RealBackend unavailable; A.3.1 path will be used.");
+        }
+    }
 
     let app_state = state::AppState {
         config: Arc::clone(&cfg),

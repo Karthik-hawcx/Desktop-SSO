@@ -134,12 +134,28 @@ pub fn install_default(backend: Arc<dyn NCryptBackend>) {
         .expect("ncrypt::install_default called twice");
 }
 
+/// Process-wide check for whether a usable NCrypt backend is installed.
+/// Returns false on TPM-less Windows where `RealBackend::new()` failed at
+/// startup. Handlers check this before dispatching to the A.4 path so the
+/// agent can return a clean `502 TPM_REQUIRED` instead of silently
+/// proceeding against an in-memory mock that would lose state on restart.
+pub fn is_available() -> bool {
+    BACKEND.get().is_some()
+}
+
 #[allow(dead_code)] // wired in setup_handler dispatch at Task 12
 pub fn default_backend() -> Arc<dyn NCryptBackend> {
     BACKEND
         .get()
         .cloned()
         .expect("ncrypt::install_default has not been called yet")
+}
+
+/// Non-panicking variant. Returns `None` when no backend is installed
+/// (TPM-less Windows). Used by code paths that would otherwise be a no-op
+/// when there's no TPM, e.g. `delete_tpm_key`.
+pub fn try_default_backend() -> Option<Arc<dyn NCryptBackend>> {
+    BACKEND.get().cloned()
 }
 
 pub mod mock;

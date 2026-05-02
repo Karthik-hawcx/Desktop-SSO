@@ -37,6 +37,7 @@ pub struct MockBackend {
 }
 
 impl MockBackend {
+    #[allow(dead_code)] // Used by tests in zka_a4 + this module's own tests.
     pub fn new() -> Self {
         Self::default()
     }

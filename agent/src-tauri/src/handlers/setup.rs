@@ -57,6 +57,17 @@ pub async fn setup_handler(
         return Err(AgentError::BadRequest("config_id is required".into()));
     }
 
+    // Operator wants A.4 but no TPM is available → return 502 TPM_REQUIRED
+    // immediately. The agent never persists a half-formed A.4 record.
+    if state.config.tpm_resident_uak && !crate::ncrypt::is_available() {
+        tracing::warn!(
+            email = %req.email,
+            config_id = %req.config_id,
+            "HAWCX_TPM_RESIDENT_UAK set but no TPM available — returning TpmRequired"
+        );
+        return Err(AgentError::TpmRequired);
+    }
+
     let path_label = if state.config.tpm_resident_uak {
         "A.4 (TPM-resident UAK via NCrypt P-256)"
     } else {
@@ -141,6 +152,13 @@ pub async fn challenge_handler(
     // the current toggle, so flipping HAWCX_TPM_RESIDENT_UAK back to off
     // doesn't break already-enrolled A.4 accounts.
     let outcome = if !record.tpm_key_handle_name.is_empty() {
+        // A.4 record. Guard: if NCrypt isn't available on this host (e.g.
+        // record was migrated from another machine, or the TPM stack
+        // disappeared), surface the typed error instead of panicking
+        // inside `default_backend()`.
+        if !crate::ncrypt::is_available() {
+            return Err(AgentError::TpmRequired);
+        }
         if req.combinedsalt.trim().is_empty() {
             return Err(AgentError::BadRequest(
                 "combinedsalt required for A.4 records".into(),
@@ -172,14 +190,26 @@ fn map_hello(e: BiometricError) -> AgentError {
     }
 }
 
-/// Maps `ZkaError` from the A.4 path. The `Tpm` variant carries an
-/// NCryptError stringified — if it contains the TPM-required signal, surface
-/// it as the typed `AgentError::TpmRequired` so the SDK fork's existing
-/// fallback to A.3 hybrid kicks in. Other errors become 500.
+/// Maps `ZkaError` from the A.4 path to the agent's HTTP error vocabulary.
+///
+/// `ZkaError::Tpm` is `NCryptError::*` stringified. Two important cases:
+/// - `"TPM 2.0 required"` → `AgentError::TpmRequired` (HTTP 502).
+/// - `"user declined the Windows Hello prompt"` → `AgentError::HelloDeclined`
+///   (HTTP 401), matching the existing biometric-gate behavior in
+///   `map_hello`.
+///
+/// Anything else falls through to 500. The SDK fork does NOT have an
+/// automatic 502→A.3 hybrid fallback today; on a TPM-less Windows box the
+/// operator must keep `HAWCX_TPM_RESIDENT_UAK` unset (the default) so the
+/// A.3.1 path is taken. The startup check in `main.rs` warns when the
+/// flag is set without TPM availability.
 fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
     match &e {
         crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
             AgentError::TpmRequired
+        }
+        crate::zka::ZkaError::Tpm(msg) if msg.contains("user declined") => {
+            AgentError::HelloDeclined
         }
         _ => AgentError::Internal(format!("zka_a4 op failed: {e}")),
     }

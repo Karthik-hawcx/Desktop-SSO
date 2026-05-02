@@ -417,7 +417,12 @@ impl KeyStore for TpmKeyStore {
         if tpm_key_handle_name.is_empty() {
             return Ok(());
         }
-        crate::ncrypt::default_backend()
+        // No TPM available → the key was never created here. Treat as a
+        // no-op rather than panicking inside `default_backend()`.
+        let Some(backend) = crate::ncrypt::try_default_backend() else {
+            return Ok(());
+        };
+        backend
             .delete_uak(tpm_key_handle_name)
             .map_err(|e| StoreError::Io {
                 path: PathBuf::from(format!("ncrypt://{tpm_key_handle_name}")),

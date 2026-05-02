@@ -123,7 +123,9 @@ certutil -store -user "Microsoft Platform Crypto Provider"
 # Look for an entry named "hawcx-uak-<sha256-hex>"
 ```
 
-Phase A.4 enrollment requires Windows TPM 2.0. On TPM-less Windows boxes (rare on Win11 hardware), the agent returns `502 TPM_REQUIRED` from `/v1/setup_device_full` and the SDK fork's existing fallback to the A.3 hybrid path takes over — the user sees an OTP-based sign-in via the legacy path. Toggle off in that environment by leaving `HAWCX_TPM_RESIDENT_UAK` unset (the default).
+Phase A.4 enrollment requires Windows TPM 2.0. On TPM-less Windows boxes (rare on Win11 hardware), the agent returns `502 TPM_REQUIRED` from `/v1/setup_device_full` whenever the operator has set `HAWCX_TPM_RESIDENT_UAK`. **There is no automatic fallback to the A.3 hybrid path on a 502** — the SDK fork sees the error and the sign-in fails. The correct response on a TPM-less host is to **leave `HAWCX_TPM_RESIDENT_UAK` unset** (the default), so the agent routes through the A.3.1 in-memory path instead.
+
+The agent also detects this at startup: if `HAWCX_TPM_RESIDENT_UAK` is set but `RealBackend::new()` fails to open the Microsoft Platform Crypto Provider, the agent logs a warning at `WARN` level (`HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — /v1/setup_device_full will return 502 TPM_REQUIRED`). `/v1/health` reports `tpm_resident_uak: false` in this state — the SDK can read it before sign-in to detect the misconfiguration.
 
 To leave the A.4 path off entirely (revert to A.3.1 behavior for new enrollments without rolling back the binary), unset the env var. Records already enrolled under A.4 keep working at challenge time regardless — the dispatch is on record shape, not the toggle.
 

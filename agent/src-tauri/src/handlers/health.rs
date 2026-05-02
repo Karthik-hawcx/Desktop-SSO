@@ -12,8 +12,11 @@ pub struct HealthResponse {
     status: &'static str,
     version: &'static str,
     supported_methods: Vec<&'static str>,
-    /// Phase A.4 — true when HAWCX_TPM_RESIDENT_UAK is on. The demo's
-    /// telemetry chip can show this; it does NOT influence wire format.
+    /// Phase A.4 — true when HAWCX_TPM_RESIDENT_UAK is on AND a real
+    /// NCrypt backend is installed (i.e. this host has a usable TPM 2.0).
+    /// On a TPM-less box the toggle alone isn't enough — the agent will
+    /// return 502 TPM_REQUIRED if anything tries to use the A.4 path —
+    /// so we report the *effective* state, not the raw config.
     tpm_resident_uak: bool,
 }
 
@@ -33,6 +36,6 @@ pub async fn handler(State(state): State<AppState>) -> Json<HealthResponse> {
             "setup_device_full",
             "device_challenge_full",
         ],
-        tpm_resident_uak: state.config.tpm_resident_uak,
+        tpm_resident_uak: state.config.tpm_resident_uak && crate::ncrypt::is_available(),
     })
 }
