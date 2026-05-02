@@ -33,6 +33,11 @@ pub struct ChallengeRequest {
     pub email: String,
     pub challenge: String,
     pub domain: String,
+    /// Phase A.4 — IDP-returned combinedsalt (carries d_server in the
+    /// trailing 32 bytes for A.4 records). Required for A.4 path; A.3.1
+    /// records ignore it.
+    #[serde(default)]
+    pub combinedsalt: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,10 +141,16 @@ pub async fn challenge_handler(
     // the current toggle, so flipping HAWCX_TPM_RESIDENT_UAK back to off
     // doesn't break already-enrolled A.4 accounts.
     let outcome = if !record.tpm_key_handle_name.is_empty() {
+        if req.combinedsalt.trim().is_empty() {
+            return Err(AgentError::BadRequest(
+                "combinedsalt required for A.4 records".into(),
+            ));
+        }
         crate::zka_a4::handle_device_challenge(
             crate::ncrypt::default_backend(),
             &record,
             &req.challenge,
+            &req.combinedsalt,
             &req.domain,
         )
         .map_err(map_zka_setup)?
@@ -232,6 +243,7 @@ mod tests {
                 email: "alice@example.com".into(),
                 challenge: challenge_b64.clone(),
                 domain: "example.com".into(),
+                combinedsalt: String::new(), // A.3.1 record path doesn't use it
             }),
         )
         .await

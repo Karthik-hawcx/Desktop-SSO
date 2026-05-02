@@ -5,20 +5,30 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+use hkdf::Hkdf;
 use p256::ecdh::diffie_hellman;
 use p256::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p256::{EncodedPoint, PublicKey, SecretKey};
 use rand::rngs::OsRng;
+use sha2::Sha256;
 use zeroize::Zeroizing;
 
 use super::{
-    EphemeralSecret, EphemeralSecretInner, NCryptBackend, NCryptError, UakHandle, UakHandleInner,
+    EphemeralSecret, EphemeralSecretInner, NCryptBackend, NCryptError, SecretHandle,
+    SecretHandleInner, UakHandle, UakHandleInner,
 };
 
 /// Stored mock key wraps a SecretKey. Production-grade impls would zero on
 /// drop; for tests this is fine since the backend's lifetime is the test.
 pub(crate) struct MockKey {
     pub(crate) secret: SecretKey,
+}
+
+/// Mock SS — holds the raw 32 bytes. The real impl never has the bytes;
+/// the mock impl needs them to perform HKDF in software. Bytes are
+/// inaccessible from outside the module (no public accessor).
+pub(crate) struct MockSecret {
+    bytes: Zeroizing<[u8; 32]>,
 }
 
 #[derive(Default)]
@@ -50,11 +60,11 @@ impl NCryptBackend for MockBackend {
             .ok_or_else(|| NCryptError::NotFound(name.to_string()))
     }
 
-    fn ecdh(
+    fn secret_agreement(
         &self,
         uak: &UakHandle,
         peer_public_sec1: &[u8],
-    ) -> Result<Zeroizing<[u8; 32]>, NCryptError> {
+    ) -> Result<SecretHandle, NCryptError> {
         let secret = match &uak.0 {
             UakHandleInner::Mock(k) => &k.secret,
             #[cfg(windows)]
@@ -69,8 +79,28 @@ impl NCryptBackend for MockBackend {
             .ok_or(NCryptError::Malformed("peer pubkey not on P-256 curve"))?;
 
         let shared = diffie_hellman(secret.to_nonzero_scalar(), peer_pub.as_affine());
+        let mut bytes = Zeroizing::new([0u8; 32]);
+        bytes.copy_from_slice(shared.raw_secret_bytes().as_slice());
+        Ok(SecretHandle(SecretHandleInner::Mock(MockSecret { bytes })))
+    }
+
+    fn derive_hkdf(
+        &self,
+        secret: &SecretHandle,
+        salt: &[u8],
+        info: &[u8],
+    ) -> Result<Zeroizing<[u8; 32]>, NCryptError> {
+        let bytes = match &secret.0 {
+            SecretHandleInner::Mock(s) => &s.bytes,
+            #[cfg(windows)]
+            SecretHandleInner::Real(_) => {
+                return Err(NCryptError::Malformed("Real handle passed to MockBackend"))
+            }
+        };
+        let hk = Hkdf::<Sha256>::new(Some(salt), bytes.as_ref());
         let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(shared.raw_secret_bytes().as_slice());
+        hk.expand(info, out.as_mut())
+            .map_err(|_| NCryptError::Malformed("HKDF expand failed"))?;
         Ok(out)
     }
 
@@ -127,30 +157,34 @@ mod tests {
     }
 
     #[test]
-    fn ecdh_is_symmetric_with_ephemeral_peer() {
+    fn hkdf_derivation_is_deterministic_for_fixed_inputs() {
+        // The opaque SecretHandle isn't comparable, but we can check that
+        // two derivations against the same (uak, peer, salt, info) tuple
+        // produce identical 32-byte outputs.
         let backend = MockBackend::new();
         let uak = backend.create_or_open_uak("uak").unwrap();
-        let uak_pub = backend.export_uak_public(&uak).unwrap();
+        let (_peer_secret, peer_pub) = backend.ephemeral_p256_keypair().unwrap();
 
-        let (peer_secret, peer_pub) = backend.ephemeral_p256_keypair().unwrap();
+        let h1 = backend.secret_agreement(&uak, &peer_pub).unwrap();
+        let sk_a = backend.derive_hkdf(&h1, b"salt", b"Symmetrickey0").unwrap();
 
-        let ss_uak = backend.ecdh(&uak, &peer_pub).unwrap();
+        let h2 = backend.secret_agreement(&uak, &peer_pub).unwrap();
+        let sk_b = backend.derive_hkdf(&h2, b"salt", b"Symmetrickey0").unwrap();
 
-        // Compute the other-side ECDH manually to assert symmetry.
-        let peer_secret_inner = match peer_secret.0 {
-            EphemeralSecretInner::Mock(s) => s,
-            #[cfg(windows)]
-            EphemeralSecretInner::Real(_) => unreachable!("mock backend never returns real"),
-        };
-        let uak_pub_encoded = EncodedPoint::from_bytes(uak_pub).unwrap();
-        let uak_pub_key: PublicKey =
-            Option::from(PublicKey::from_encoded_point(&uak_pub_encoded)).unwrap();
-        let ss_peer = diffie_hellman(
-            peer_secret_inner.to_nonzero_scalar(),
-            uak_pub_key.as_affine(),
-        );
+        assert_eq!(sk_a.as_ref(), sk_b.as_ref());
+    }
 
-        assert_eq!(&ss_uak[..], ss_peer.raw_secret_bytes().as_slice());
+    #[test]
+    fn hkdf_different_info_gives_different_keys() {
+        let backend = MockBackend::new();
+        let uak = backend.create_or_open_uak("uak").unwrap();
+        let (_peer_secret, peer_pub) = backend.ephemeral_p256_keypair().unwrap();
+        let h = backend.secret_agreement(&uak, &peer_pub).unwrap();
+
+        let sk0 = backend.derive_hkdf(&h, b"s", b"Symmetrickey0").unwrap();
+        let sk2 = backend.derive_hkdf(&h, b"s", b"Symmetrickey2").unwrap();
+
+        assert_ne!(sk0.as_ref(), sk2.as_ref());
     }
 
     #[test]

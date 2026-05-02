@@ -374,15 +374,21 @@ export class RemoteCryptoStorage {
     }
 
     /**
-     * Phase A.3.1 — agent signs the IDP's challenge with its stored
-     * Ed25519 secret. Returns the action the SDK forwards as
-     * `submit_signature`.
+     * Phase A.3.1 / A.4 — agent signs the IDP's challenge.
+     *
+     * For A.3.1 records the agent unwraps the stored Ed25519 secret with
+     * its DPAPI/TPM-bound wrap key. For A.4 records (TPM-resident UAK)
+     * the agent re-derives SS via NCryptSecretAgreement and unwraps
+     * d_client from combinedprs, XORs with d_server (carried in the
+     * trailing 32 bytes of combinedsalt that the IDP returns at challenge
+     * time), and signs.
      */
     async executeChallenge(challenge, config) {
         const resp = await this._post("/v1/device_challenge_full", {
             config_id: this.configId,
             email: this._canonEmail(config.userIdentifier),
             challenge: challenge.challenge,
+            combinedsalt: challenge.combinedsalt,
             domain: challenge.domain,
         });
         return {

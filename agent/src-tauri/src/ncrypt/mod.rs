@@ -31,9 +31,18 @@ pub enum NCryptError {
 
 /// Public interface every NCrypt operation flows through. The mock impl
 /// exists for unit tests; the real impl is installed at agent startup.
+///
+/// Phase A.4 (Hawcx_v1_Windows_Agent_Profile §3, §12): the shared secret
+/// SS never leaves the TPM in scalar form. The trait exposes
+/// `secret_agreement` returning an opaque `SecretHandle`, and downstream
+/// keys are derived via `derive_hkdf` against that handle. SK0, SK1, SK2,
+/// HDS, and SS_tag are 32-byte HKDF outputs; the raw SS bytes are never
+/// available to agent code.
 pub trait NCryptBackend: Send + Sync {
     /// Create a new persistent P-256 ECDH key bound to the TPM (or return
-    /// the existing key if one already exists with this name). Idempotent.
+    /// the existing key if one already exists with this name). The real
+    /// backend sets `NCRYPT_EXPORT_POLICY_PROPERTY = 0` so the private
+    /// scalar is non-exportable. Idempotent.
     fn create_or_open_uak(&self, name: &str) -> Result<UakHandle, NCryptError>;
 
     /// Open an existing persistent key by name. Errors with `NotFound` if
@@ -42,13 +51,23 @@ pub trait NCryptBackend: Send + Sync {
 
     /// Run ECDH against the TPM-resident UAK. `peer_public_sec1` is the
     /// uncompressed SEC1 P-256 point (`0x04 || x || y`, 65 bytes). Returns
-    /// the raw 32-byte shared secret extracted via NCRYPT_KDF_RAW_SECRET.
-    /// May fire the OS Windows Hello prompt under
+    /// an opaque handle to the shared secret — the bytes are never
+    /// exposed to agent code. May fire the OS Hello prompt under
     /// NCRYPT_UI_PROTECT_KEY_FLAG.
-    fn ecdh(
+    fn secret_agreement(
         &self,
         uak: &UakHandle,
         peer_public_sec1: &[u8],
+    ) -> Result<SecretHandle, NCryptError>;
+
+    /// Derive a 32-byte symmetric key from the SS handle via
+    /// HKDF-SHA256(salt, info). The TPM performs the derivation; SS
+    /// itself is not extracted.
+    fn derive_hkdf(
+        &self,
+        secret: &SecretHandle,
+        salt: &[u8],
+        info: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, NCryptError>;
 
     /// Export the UAK's public side as uncompressed SEC1 (65 bytes). No
@@ -65,6 +84,18 @@ pub trait NCryptBackend: Send + Sync {
     /// transcript: returns `(secret, sec1_uncompressed_public)`. The secret
     /// is dropped after one ECDH call.
     fn ephemeral_p256_keypair(&self) -> Result<(EphemeralSecret, [u8; 65]), NCryptError>;
+}
+
+/// Opaque handle to a TPM-derived shared secret. Real impl wraps an
+/// `NCRYPT_SECRET_HANDLE`; mock impl wraps the SS bytes (the bytes are
+/// inaccessible from outside the module — only `derive_hkdf` consumes
+/// them, and only via the trait).
+pub struct SecretHandle(pub(crate) SecretHandleInner);
+
+pub(crate) enum SecretHandleInner {
+    #[cfg(windows)]
+    Real(real::RealSecret),
+    Mock(mock::MockSecret),
 }
 
 /// Opaque handle to an NCrypt key. The Real impl wraps an HCRYPTKEY-like
