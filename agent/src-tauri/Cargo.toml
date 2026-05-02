@@ -45,6 +45,9 @@ hkdf = "0.12"
 aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 
+# Phase A.4 — P-256 ECDH for the MockBackend (real backend goes via NCrypt).
+p256 = { version = "0.13", features = ["ecdh", "arithmetic"] }
+
 # In-memory wrap-key cache in tpm.rs (Hello dedup).
 once_cell = "1"
 

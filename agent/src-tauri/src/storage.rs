@@ -92,6 +92,13 @@ pub trait KeyStore: Send + Sync {
     fn is_hello_gated(&self) -> bool {
         false
     }
+
+    /// Phase A.4 — delete a TPM-resident UAK by its NCrypt key name.
+    /// Idempotent (no-op if the key did not exist). Default impl is a
+    /// no-op for stores that don't manage NCrypt keys (e.g. DpapiKeyStore).
+    fn delete_tpm_key(&self, _tpm_key_handle_name: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
 pub struct DpapiKeyStore {
@@ -406,6 +413,23 @@ impl KeyStore for TpmKeyStore {
         true
     }
 
+    fn delete_tpm_key(&self, tpm_key_handle_name: &str) -> Result<(), StoreError> {
+        if tpm_key_handle_name.is_empty() {
+            return Ok(());
+        }
+        // No TPM available → the key was never created here. Treat as a
+        // no-op rather than panicking inside `default_backend()`.
+        let Some(backend) = crate::ncrypt::try_default_backend() else {
+            return Ok(());
+        };
+        backend
+            .delete_uak(tpm_key_handle_name)
+            .map_err(|e| StoreError::Io {
+                path: PathBuf::from(format!("ncrypt://{tpm_key_handle_name}")),
+                source: std::io::Error::other(e.to_string()),
+            })
+    }
+
     fn list_accounts(&self) -> Result<Vec<AccountSummary>, StoreError> {
         let dir = self.inner.keys_dir.join("sdk");
         if !dir.is_dir() {
@@ -590,8 +614,10 @@ mod tests {
             config_id: config_id.into(),
             email: email.into(),
             algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
             uak_secret: secret.to_bytes(),
-            peer_public: [0u8; 32],
+            peer_public: Vec::new(),
             combinedprs: Vec::new(),
             iv0: [0u8; 12],
             ed25519_secret: [0u8; 32],

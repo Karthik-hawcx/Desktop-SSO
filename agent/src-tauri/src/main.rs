@@ -14,6 +14,7 @@ mod crypto;
 mod error;
 mod handlers;
 mod idp_client;
+mod ncrypt;
 mod server;
 mod state;
 mod storage;
@@ -21,6 +22,7 @@ mod tls;
 mod tpm;
 mod wire;
 mod zka;
+mod zka_a4;
 
 use std::sync::{Arc, OnceLock};
 
@@ -92,6 +94,35 @@ fn main() {
             }
         },
     };
+
+    // Phase A.4 — install the NCrypt backend if a TPM is available.
+    // On a TPM 2.0 box, the real backend wraps the Microsoft Platform
+    // Crypto Provider. On TPM-less Windows we leave the OnceLock unset;
+    // `ncrypt::is_available()` returns false and handlers return
+    // `502 TPM_REQUIRED` when the operator set `HAWCX_TPM_RESIDENT_UAK`
+    // on a box that can't support it.
+    //
+    // (An earlier revision installed a MockBackend fallback here. That
+    // silently succeeded at enrollment and broke at challenge time on
+    // the next agent restart — fixed by leaving the slot empty so the
+    // failure is loud and typed at the right boundary.)
+    match ncrypt::real::RealBackend::new() {
+        Ok(b) => {
+            info!("Phase A.4 NCrypt RealBackend installed (TPM-resident UAK available)");
+            ncrypt::install_default(Arc::new(b));
+        }
+        Err(e) if cfg.tpm_resident_uak => {
+            tracing::warn!(
+                error = %e,
+                "HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — \
+                 /v1/setup_device_full will return 502 TPM_REQUIRED. \
+                 Unset HAWCX_TPM_RESIDENT_UAK to enroll via the A.3.1 path."
+            );
+        }
+        Err(e) => {
+            info!(error = %e, "NCrypt RealBackend unavailable; A.3.1 path will be used.");
+        }
+    }
 
     let app_state = state::AppState {
         config: Arc::clone(&cfg),
@@ -329,9 +360,27 @@ fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash:
     };
     let cfg = matched.config_id.clone();
     let email = matched.email.clone();
+
+    // Phase A.4 — capture the TPM key name (if this is an A.4 record) so
+    // we can wipe the NCrypt-resident UAK alongside the encrypted blob.
+    let tpm_name = state
+        .key_store
+        .load_device_record(&cfg, &email)
+        .map(|r| r.tpm_key_handle_name)
+        .unwrap_or_default();
+
     match state.key_store.delete_device_record(&cfg, &email) {
         Ok(()) => {
             info!(email = %email, config_id = %cfg, "Device record deleted via tray Forget");
+            if !tpm_name.is_empty() {
+                if let Err(e) = state.key_store.delete_tpm_key(&tpm_name) {
+                    tracing::warn!(
+                        error = %e,
+                        name = %tpm_name,
+                        "delete_tpm_key failed during tray Forget; TPM key may remain"
+                    );
+                }
+            }
             notify(
                 app,
                 "Hawcx Agent — Forgot device",

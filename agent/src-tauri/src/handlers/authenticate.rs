@@ -128,6 +128,7 @@ mod tests {
             base_url: url::Url::parse("https://test.example/").unwrap(),
             config_id: "test-config-id".into(),
             agent_port: 4443,
+            tpm_resident_uak: false,
         });
         (
             AppState {
