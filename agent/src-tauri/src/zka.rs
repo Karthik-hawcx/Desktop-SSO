@@ -32,7 +32,6 @@ pub enum ZkaError {
 }
 
 const HKDF_LEN: usize = 32; // 256-bit derived keys
-const AES_GCM_NONCE_LEN: usize = 12;
 const INFO_SYMMETRICKEY0: &[u8] = b"Symmetrickey0";
 const INFO_SYMMETRICKEY1: &[u8] = b"Symmetrickey1";
 
@@ -395,7 +394,13 @@ fn aes_gcm_encrypt(
     let cipher = Aes256Gcm::new(key.into());
     let nonce = Nonce::from_slice(nonce);
     cipher
-        .encrypt(nonce, Payload { msg: plaintext, aad })
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|e| ZkaError::Aead(e.to_string()))
 }
 
@@ -474,9 +479,10 @@ mod tests {
 
         let verifying = ed25519_dalek::VerifyingKey::from_bytes(&pus_raw).unwrap();
         let sig_bytes = STANDARD.decode(&signed.signature_b64).unwrap();
-        let sig =
-            ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
-        verifying.verify(&expected, &sig).expect("signature must verify");
+        let sig = ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
+        verifying
+            .verify(&expected, &sig)
+            .expect("signature must verify");
     }
 
     /// Test-only AES-GCM decrypt mirroring the IDP's

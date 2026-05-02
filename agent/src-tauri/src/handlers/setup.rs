@@ -58,13 +58,8 @@ pub async fn setup_handler(
         "Running A.3.1 setup_device"
     );
 
-    let outcome = crate::zka::setup_device(
-        &req.config_id,
-        &req.email,
-        &req.domain,
-        &req.algorithm,
-    )
-    .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?;
+    let outcome = crate::zka::setup_device(&req.config_id, &req.email, &req.domain, &req.algorithm)
+        .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?;
 
     state
         .key_store
@@ -203,11 +198,12 @@ mod tests {
         let verifying = ed25519_dalek::VerifyingKey::from_bytes(&pus_raw).unwrap();
 
         let sig_bytes = STANDARD.decode(&resp.0.signature).unwrap();
-        let sig =
-            ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
+        let sig = ed25519_dalek::Signature::from_bytes(sig_bytes.as_slice().try_into().unwrap());
         let mut expected = STANDARD.decode(&challenge_b64).unwrap();
         expected.extend_from_slice(b"example.com");
-        verifying.verify(&expected, &sig).expect("signature must verify");
+        verifying
+            .verify(&expected, &sig)
+            .expect("signature must verify");
     }
 
     #[tokio::test]
@@ -244,9 +240,6 @@ mod tests {
         let tuple = state
             .key_store
             .read_replay_tuple("tenant-A", "alice@example.com");
-        assert_eq!(
-            tuple,
-            Some((resp.0.keyset, resp.0.hindex, resp.0.sk2))
-        );
+        assert_eq!(tuple, Some((resp.0.keyset, resp.0.hindex, resp.0.sk2)));
     }
 }

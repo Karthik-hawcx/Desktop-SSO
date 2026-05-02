@@ -78,11 +78,7 @@ pub trait KeyStore: Send + Sync {
     /// sidecar; DpapiKeyStore decrypts the per-user record (DPAPI is not
     /// Hello-gated). Returns `None` when no record exists or the record
     /// is pre-A.3.1 (no replay tuple stored).
-    fn read_replay_tuple(
-        &self,
-        config_id: &str,
-        email: &str,
-    ) -> Option<(String, String, String)>;
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)>;
 
     /// List every enrolled account on disk for this Windows user. Used by the
     /// browser-side account picker (the "Sign in with Hawcx" multi-account
@@ -201,11 +197,7 @@ impl KeyStore for DpapiKeyStore {
         })
     }
 
-    fn read_replay_tuple(
-        &self,
-        config_id: &str,
-        email: &str,
-    ) -> Option<(String, String, String)> {
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
         // DPAPI is per-user-key, not Hello-gated. Decrypt and project.
         let path = self.device_record_path(config_id, email);
         if !path.is_file() {
@@ -399,11 +391,7 @@ impl KeyStore for TpmKeyStore {
         Ok(())
     }
 
-    fn read_replay_tuple(
-        &self,
-        config_id: &str,
-        email: &str,
-    ) -> Option<(String, String, String)> {
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
         // Read the plaintext .meta sidecar — no Hello, no wrap-key derive.
         let path = self.meta_path(config_id, email);
         let bytes = std::fs::read(&path).ok()?;

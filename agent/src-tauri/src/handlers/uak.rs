@@ -176,8 +176,9 @@ pub async fn lookup_handler(
     // wrap-key derivation. The keyset/hindex/sk2 fields are non-secret per
     // protocol — they go to the IDP at every login. A.3.1 callers don't
     // need the UAK pubkey, so we skip load_device_record entirely.
-    if let Some((keyset, hindex, sk2)) =
-        state.key_store.read_replay_tuple(&req.config_id, &req.email)
+    if let Some((keyset, hindex, sk2)) = state
+        .key_store
+        .read_replay_tuple(&req.config_id, &req.email)
     {
         return Ok(Json(LookupResponse::Found {
             exists: true,
@@ -473,7 +474,9 @@ mod tests {
         .await
         .expect("lookup");
         match resp.0 {
-            LookupResponse::Found { exists, public_jwk, .. } => {
+            LookupResponse::Found {
+                exists, public_jwk, ..
+            } => {
                 assert!(exists);
                 // Legacy A.3 record (no replay tuple) → fall-through path returns pubkey.
                 let jwk = public_jwk.expect("legacy record returns pubkey via load_device_record");
