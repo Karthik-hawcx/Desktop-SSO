@@ -29,6 +29,8 @@ pub enum ZkaError {
     Hkdf,
     #[error("invalid input: {0}")]
     Invalid(String),
+    #[error("TPM operation failed: {0}")]
+    Tpm(String),
 }
 
 const HKDF_LEN: usize = 32; // 256-bit derived keys
@@ -134,18 +136,25 @@ pub struct DeviceRecord {
     /// `/v1/uak_derive` path. Cleanup PR (post-flip) drops this field.
     #[zeroize(skip)]
     pub uak_secret: [u8; 32],
-    /// Pre-A.3 peer DH public key. Zero-filled for A.3 records.
+    /// Peer DH public key. 32 bytes for A.3.1 X25519 (zeroed); 65 bytes for
+    /// A.4 SEC1-uncompressed P-256. Widened from `[u8; 32]` to `Vec<u8>` to
+    /// hold either shape; old A.3.1 records read fine via #[serde(default)]
+    /// because their JSON form was an array of integers.
     #[zeroize(skip)]
-    pub peer_public: [u8; 32],
-    /// Pre-A.3 wrapped Ed25519 private key. Empty for A.3 records.
+    #[serde(default)]
+    pub peer_public: Vec<u8>,
+    /// Pre-A.3 wrapped Ed25519 private key. Empty for A.3.1 records;
+    /// populated for A.4 records (Ed25519 secret AES-GCM-wrapped under SK0).
     pub combinedprs: Vec<u8>,
-    /// Pre-A.3 IV. Zero-filled for A.3 records.
+    /// AES-GCM IV for combinedprs. Zero-filled for A.3.1 records;
+    /// populated for A.4 records.
     pub iv0: [u8; 12],
 
     // --- A.3.1 (new) --------------------------------------------------------
     /// Ed25519 32-byte private key used to sign IDP challenges. Wrapped at
     /// rest by TpmKeyStore; lives in process RAM only briefly during a
-    /// challenge_handler call.
+    /// challenge_handler call. Zero-filled for A.4 records (the Ed25519
+    /// secret lives wrapped inside `combinedprs` under SK0 instead).
     #[zeroize(skip)]
     #[serde(default)]
     pub ed25519_secret: [u8; 32],
@@ -160,6 +169,18 @@ pub struct DeviceRecord {
     #[zeroize(skip)]
     #[serde(default)]
     pub sk2_b64: String,
+
+    // --- A.4 (new) ----------------------------------------------------------
+    /// Salt for SK0 = HKDF(SS, salt0, "Symmetrickey0"). Populated for A.4
+    /// records; zero-filled for A.3.1 records.
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub salt0: [u8; 32],
+    /// Stable NCrypt key name for the TPM-resident UAK. Empty string for
+    /// A.3.1 records; non-empty for A.4 records (handler dispatch on this).
+    #[zeroize(skip)]
+    #[serde(default)]
+    pub tpm_key_handle_name: String,
 
     /// Unix-millis enrollment time.
     pub enrolled_at_ms: i64,
@@ -330,8 +351,10 @@ pub fn setup_device(
         config_id: config_id.into(),
         email: user_id.into(),
         algorithm_type: ALGORITHM_ED25519.into(),
+        salt0: [0u8; 32],
+        tpm_key_handle_name: String::new(),
         uak_secret: [0u8; 32], // A.3.1 records don't keep the UAK
-        peer_public: [0u8; 32],
+        peer_public: Vec::new(),
         combinedprs: Vec::new(),
         iv0: [0u8; 12],
         ed25519_secret: ed25519_secret_bytes,
@@ -537,8 +560,10 @@ mod tests {
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
             algorithm_type: super::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
             uak_secret: [42u8; 32],
-            peer_public: [0u8; 32],
+            peer_public: Vec::new(),
             combinedprs: Vec::new(),
             iv0: [0u8; 12],
             ed25519_secret: [0u8; 32],
@@ -596,8 +621,10 @@ mod tests {
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
             algorithm_type: super::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
             uak_secret: [0u8; 32],
-            peer_public: [0u8; 32],
+            peer_public: Vec::new(),
             combinedprs: Vec::new(),
             iv0: [0u8; 12],
             ed25519_secret: [7u8; 32],
@@ -639,6 +666,36 @@ mod tests {
         // records. Reverting to @1 silently here would break the migration
         // path documented in docs/DEMO.md.
         assert_eq!(super::DFP_AGENT_BUI, b"com.hawcx.desktop-agent@2");
+    }
+
+    #[test]
+    fn device_record_a4_serde_round_trip() {
+        // Phase A.4 schema check: the new salt0 + tpm_key_handle_name
+        // fields survive a JSON round-trip, and peer_public widening to
+        // Vec<u8> holds 65-byte SEC1-uncompressed P-256 cleanly.
+        let r = super::DeviceRecord {
+            config_id: "c".into(),
+            email: "e".into(),
+            algorithm_type: super::ALGORITHM_ED25519.into(),
+            uak_secret: [0; 32],
+            peer_public: vec![4u8; 65],
+            combinedprs: vec![1, 2, 3],
+            iv0: [9; 12],
+            ed25519_secret: [0; 32],
+            keyset_b64: "k".into(),
+            hindex_b64: "h".into(),
+            sk2_b64: "s".into(),
+            salt0: [7; 32],
+            tpm_key_handle_name: "hawcx-uak-abc".into(),
+            enrolled_at_ms: 100,
+            expires_at_ms: 200,
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        let back: super::DeviceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.peer_public, vec![4u8; 65]);
+        assert_eq!(back.salt0, [7; 32]);
+        assert_eq!(back.tpm_key_handle_name, "hawcx-uak-abc");
+        assert_eq!(back.combinedprs, vec![1, 2, 3]);
     }
 
     #[test]
