@@ -589,7 +589,7 @@ mod tests {
         crate::zka::DeviceRecord {
             config_id: config_id.into(),
             email: email.into(),
-            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
             uak_secret: secret.to_bytes(),
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
@@ -663,7 +663,7 @@ mod tests {
         assert_eq!(accounts[2].email, "alice@example.com");
 
         // Algorithm is faithfully reflected.
-        assert!(accounts.iter().all(|a| a.algorithm.starts_with("X25519")));
+        assert!(accounts.iter().all(|a| a.algorithm == "Ed25519"));
     }
 
     #[test]

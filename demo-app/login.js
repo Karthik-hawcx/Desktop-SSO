@@ -229,11 +229,14 @@ const cryptoStorage = await createCryptoStorage({
 });
 
 if (cryptoStorage && cryptoStorage.isRemote && !ENABLE_AGENT_FULL_BYTEEXACT) {
-  // Strip A.3.1 methods so the SDK fork's `typeof === "function"` checks
+  // Shadow A.3.1 methods so the SDK fork's `typeof === "function"` checks
   // skip the new branches and the legacy A.3 hybrid path runs.
-  delete cryptoStorage.executeSetup;
-  delete cryptoStorage.executeChallenge;
-  delete cryptoStorage.loadCachedCredentials;
+  // `delete` is a no-op on prototype methods (the methods live on the
+  // class, not the instance), so we assign `undefined` as an own property
+  // — that DOES shadow the prototype and `typeof` returns "undefined".
+  cryptoStorage.executeSetup = undefined;
+  cryptoStorage.executeChallenge = undefined;
+  cryptoStorage.loadCachedCredentials = undefined;
 }
 
 const auth = createHawcxAuth({

@@ -23,7 +23,7 @@ use crate::error::AgentError;
 use crate::state::AppState;
 use crate::zka::{
     derive_sk0_sk2, x25519_public_from_jwk, x25519_public_to_jwk, DeviceRecord, X25519Jwk,
-    ALGORITHM_X25519,
+    ALGORITHM_ED25519,
 };
 
 #[derive(Debug, Deserialize)]
@@ -125,7 +125,7 @@ pub async fn create_handler(
     let record = DeviceRecord {
         config_id: req.config_id.clone(),
         email: req.email.clone(),
-        algorithm_type: ALGORITHM_X25519.into(),
+        algorithm_type: ALGORITHM_ED25519.into(),
         uak_secret: uak_secret.to_bytes(),
         peer_public: [0u8; 32],
         combinedprs: Vec::new(),
@@ -410,7 +410,7 @@ mod tests {
         let record = crate::zka::DeviceRecord {
             config_id: "tenant-A".into(),
             email: "alice@example.com".into(),
-            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
             uak_secret: uak_arr,
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
@@ -493,7 +493,7 @@ mod tests {
         let record = crate::zka::DeviceRecord {
             config_id: "tenant-A".into(),
             email: "alice@example.com".into(),
-            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
             uak_secret: [0u8; 32], // A.3.1 record — no UAK
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
