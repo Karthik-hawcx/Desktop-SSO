@@ -217,10 +217,15 @@ const presence = HawcxDesktopPresence.create();
 //
 // Phase A.3.1 — when true, the SDK fork's RemoteCryptoStorage exposes
 // executeSetup / executeChallenge / loadCachedCredentials, and the SDK
-// runs the agent-driven full byte-exact path. When false (dark-merge
-// default), the methods are stripped off the instance after construction
-// and the SDK falls back to the Phase A.3 hybrid path.
-const ENABLE_AGENT_FULL_BYTEEXACT = false;
+// runs the agent-driven full byte-exact path. When false, the methods
+// are shadowed on the instance after construction and the SDK falls
+// back to the Phase A.3 hybrid path.
+//
+// Default flipped to true after §10.3 acceptance against dev IDP:
+// fresh enrollment via /v1/setup_device_full + /v1/device_challenge_full
+// succeeded; Incognito sign-in skipped OTP, confirming the agent-side
+// UAK is canonical across browser profiles.
+const ENABLE_AGENT_FULL_BYTEEXACT = true;
 
 const { createCryptoStorage } = await import('/vendor/hawcx-core/crypto/crypto-storage.js');
 const cryptoStorage = await createCryptoStorage({
