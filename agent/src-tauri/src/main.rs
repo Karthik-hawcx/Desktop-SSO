@@ -94,6 +94,26 @@ fn main() {
         },
     };
 
+    // Phase A.4 — install the NCrypt backend before any handler runs. On a
+    // TPM 2.0 box, the real backend wraps the Microsoft Platform Crypto
+    // Provider. On TPM-less Windows we install the mock so the agent boots,
+    // and setup_handler returns 502 TPM_REQUIRED when the toggle is on
+    // (the SDK fork's existing fallback to the A.3 hybrid path takes over).
+    let ncrypt_backend: Arc<dyn ncrypt::NCryptBackend> = match ncrypt::real::RealBackend::new() {
+        Ok(b) => {
+            info!("Phase A.4 NCrypt RealBackend installed (TPM-resident UAK available)");
+            Arc::new(b)
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Phase A.4 NCrypt RealBackend unavailable; installing MockBackend fallback"
+            );
+            Arc::new(ncrypt::mock::MockBackend::new())
+        }
+    };
+    ncrypt::install_default(ncrypt_backend);
+
     let app_state = state::AppState {
         config: Arc::clone(&cfg),
         idp,

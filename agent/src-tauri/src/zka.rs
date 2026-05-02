@@ -32,8 +32,8 @@ pub enum ZkaError {
 }
 
 const HKDF_LEN: usize = 32; // 256-bit derived keys
-const INFO_SYMMETRICKEY0: &[u8] = b"Symmetrickey0";
-const INFO_SYMMETRICKEY1: &[u8] = b"Symmetrickey1";
+pub(crate) const INFO_SYMMETRICKEY0: &[u8] = b"Symmetrickey0";
+pub(crate) const INFO_SYMMETRICKEY1: &[u8] = b"Symmetrickey1";
 
 /// Algorithm identifier the SDK negotiates. The wire value matches the
 /// IDP's `SUPPORTED_ALGORITHMS` (a single-element list `["Ed25519"]`).
@@ -45,7 +45,7 @@ pub const ALGORITHM_ED25519: &str = "Ed25519";
 /// suffix on `DFP_AGENT_BUI` lets future agent releases force re-enrollment
 /// (by bumping `@N`) without changing the algorithm itself. The IDP never
 /// reads these values; they hash into the opaque hindex.
-pub const DFP_AGENT_BUI: &[u8] = b"com.hawcx.desktop-agent@1";
+pub const DFP_AGENT_BUI: &[u8] = b"com.hawcx.desktop-agent@2";
 pub const DFP_AGENT_OS_TYPE: &[u8] = b"Windows";
 
 /// Compute dfp = SHA-256(hds || DFP_AGENT_BUI || DFP_AGENT_OS_TYPE).
@@ -385,7 +385,7 @@ pub fn handle_device_challenge(
     })
 }
 
-fn aes_gcm_encrypt(
+pub(crate) fn aes_gcm_encrypt(
     key: &[u8; 32],
     nonce: &[u8],
     plaintext: &[u8],
@@ -406,7 +406,32 @@ fn aes_gcm_encrypt(
         .map_err(|e| ZkaError::Aead(e.to_string()))
 }
 
-fn hkdf_expand(ikm: &[u8], salt: &[u8], info: &[u8]) -> Result<[u8; HKDF_LEN], ZkaError> {
+pub(crate) fn aes_gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Result<Vec<u8>, ZkaError> {
+    use aes_gcm::aead::{Aead, KeyInit, Payload};
+    use aes_gcm::{Aes256Gcm, Nonce};
+    let cipher = Aes256Gcm::new(key.into());
+    let nonce = Nonce::from_slice(nonce);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|e| ZkaError::Aead(e.to_string()))
+}
+
+pub(crate) fn hkdf_expand(
+    ikm: &[u8],
+    salt: &[u8],
+    info: &[u8],
+) -> Result<[u8; HKDF_LEN], ZkaError> {
     let hk = Hkdf::<Sha256>::new(Some(salt), ikm);
     let mut out = [0u8; HKDF_LEN];
     hk.expand(info, &mut out).map_err(|_| ZkaError::Hkdf)?;
@@ -606,6 +631,14 @@ mod tests {
         assert!(r.keyset_b64.is_empty());
         assert!(r.hindex_b64.is_empty());
         assert!(r.sk2_b64.is_empty());
+    }
+
+    #[test]
+    fn dfp_agent_bui_includes_at_2_suffix() {
+        // Phase A.4 guard: bumping bui to @2 forces re-enrollment of A.3.1
+        // records. Reverting to @1 silently here would break the migration
+        // path documented in docs/DEMO.md.
+        assert_eq!(super::DFP_AGENT_BUI, b"com.hawcx.desktop-agent@2");
     }
 
     #[test]
