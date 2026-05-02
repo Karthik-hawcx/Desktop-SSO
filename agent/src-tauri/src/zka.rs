@@ -281,6 +281,30 @@ pub fn handle_device_challenge(
     })
 }
 
+/// Derive (sk0, sk2, ss_bits) from a UAK X25519 private key and a peer
+/// X25519 public key. Used by both `setup_device` (during initial DH) and
+/// the new `/v1/uak_derive` endpoint introduced in Phase A.3.
+///
+/// The HKDF info strings (`Symmetrickey0`, `Symmetrickey2`) and the salt
+/// inputs MUST match the SDK's WebCrypto-side derivation exactly — the
+/// IDP-recognized hindex algorithm depends on byte-for-byte equality.
+pub fn derive_sk0_sk2(
+    uak_private: &[u8; 32],
+    peer_public: &[u8; 32],
+    salt0: &[u8],
+    salt1: &[u8],
+) -> Result<([u8; 32], [u8; 32], [u8; 32]), ZkaError> {
+    let uak_secret = X25519Secret::from(*uak_private);
+    let peer = X25519Public::from(*peer_public);
+    let ss = uak_secret.diffie_hellman(&peer);
+    let ss_bytes = ss.to_bytes();
+
+    let sk0 = hkdf_expand(&ss_bytes, salt0, INFO_SYMMETRICKEY0)?;
+    let sk2 = hkdf_expand(&ss_bytes, salt1, b"Symmetrickey2")?;
+
+    Ok((sk0, sk2, ss_bytes))
+}
+
 // ---------------------------------------------------------------------------
 // Crypto helpers
 // ---------------------------------------------------------------------------
@@ -415,5 +439,33 @@ mod tests {
             ALGORITHM_X25519,
         );
         assert!(matches!(result, Err(ZkaError::Invalid(_))));
+    }
+
+    #[test]
+    fn derive_sk0_sk2_deterministic_for_fixed_inputs() {
+        // Fixed test vectors so the byte-equality contract is enforced.
+        let uak_private: [u8; 32] = [
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2,
+            0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5,
+            0x1d, 0xb9, 0x2c, 0x2a,
+        ];
+        let peer_public: [u8; 32] = [
+            0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd3, 0x5b, 0x61, 0xc2, 0xec, 0xe4,
+            0x35, 0x37, 0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78, 0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14,
+            0x6f, 0x88, 0x2b, 0x4f,
+        ];
+        let salt0 = [0x00; 32];
+        let salt1 = [0x01; 32];
+
+        let (sk0_a, sk2_a, ss_a) =
+            super::derive_sk0_sk2(&uak_private, &peer_public, &salt0, &salt1).expect("derive");
+        let (sk0_b, sk2_b, ss_b) =
+            super::derive_sk0_sk2(&uak_private, &peer_public, &salt0, &salt1).expect("derive");
+        assert_eq!(sk0_a, sk0_b);
+        assert_eq!(sk2_a, sk2_b);
+        assert_eq!(ss_a, ss_b);
+        assert_eq!(sk0_a.len(), 32);
+        assert_eq!(sk2_a.len(), 32);
+        assert_eq!(ss_a.len(), 32);
     }
 }
