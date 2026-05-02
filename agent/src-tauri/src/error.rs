@@ -25,6 +25,9 @@ pub enum AgentError {
     #[error("Hawcx IDP rejected request: {0}")]
     IdpRejected(String),
 
+    #[error("TPM 2.0 required for this operation but unavailable on this device")]
+    TpmRequired,
+
     #[error("internal agent error: {0}")]
     Internal(String),
 }
@@ -37,6 +40,7 @@ impl IntoResponse for AgentError {
             AgentError::HelloUnavailable(_) => (StatusCode::UNAUTHORIZED, "HELLO_UNAVAILABLE"),
             AgentError::BadRequest(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
             AgentError::IdpRejected(_) => (StatusCode::BAD_GATEWAY, "IDP_REJECTED"),
+            AgentError::TpmRequired => (StatusCode::BAD_GATEWAY, "TPM_REQUIRED"),
             AgentError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         };
 
