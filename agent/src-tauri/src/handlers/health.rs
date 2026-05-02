@@ -19,8 +19,6 @@ pub async fn handler() -> Json<HealthResponse> {
             "presence_check",
             "authenticate",
             "enroll",
-            "sdk_setup_device",
-            "sdk_device_challenge",
             "list_accounts",
             "uak_create",
             "uak_lookup",
