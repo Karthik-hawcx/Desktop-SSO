@@ -329,9 +329,25 @@ if (ENABLE_AGENT_CRYPTO_HOOKS) {
   // recognizes on next login (skipping MFA).
 }
 
+// Phase A.3 — when true, route the SDK's UAK reads/writes/derive through
+// the local agent over loopback. Default false until live-staging green
+// (see docs/superpowers/specs/2026-05-01-phase-a3-cryptostorage-proxy-design.md
+// §11). When false, SDK uses the original IndexedDB-backed CryptoStorage.
+const ENABLE_AGENT_CRYPTOSTORAGE = false;
+
+let cryptoStorage = undefined;
+if (ENABLE_AGENT_CRYPTOSTORAGE) {
+  const { createCryptoStorage } = await import('/vendor/hawcx-core/crypto/crypto-storage.js');
+  cryptoStorage = await createCryptoStorage({
+    agentBaseUrl: 'https://127.0.0.1:4443',
+    configId: window.__HAWCX_CONFIG_ID__,
+  });
+}
+
 const auth = createHawcxAuth({
   configId: window.__HAWCX_CONFIG_ID__,
   apiBase: window.__HAWCX_BASE_URL__,
+  ...(cryptoStorage ? { cryptoStorage } : {}),
 });
 
 let agentUsedThisFlow = false;
