@@ -173,7 +173,7 @@ mod tests {
                 config_id: "tenant-A".into(),
                 email: "alice@example.com".into(),
                 domain: "example.com".into(),
-                algorithm: crate::zka::ALGORITHM_X25519.into(),
+                algorithm: crate::zka::ALGORITHM_ED25519.into(),
             }),
         )
         .await
@@ -226,7 +226,7 @@ mod tests {
             config_id: "tenant-A".into(),
             email: "alice@example.com".into(),
             domain: "example.com".into(),
-            algorithm: crate::zka::ALGORITHM_X25519.into(),
+            algorithm: crate::zka::ALGORITHM_ED25519.into(),
         };
         let resp = setup_handler(State(state.clone()), Json(req))
             .await

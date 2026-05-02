@@ -35,9 +35,11 @@ const HKDF_LEN: usize = 32; // 256-bit derived keys
 const INFO_SYMMETRICKEY0: &[u8] = b"Symmetrickey0";
 const INFO_SYMMETRICKEY1: &[u8] = b"Symmetrickey1";
 
-/// Algorithm identifier the SDK negotiates. Recorded in `DeviceRecord` so
-/// future P-256 ECDH support can coexist alongside X25519.
-pub const ALGORITHM_X25519: &str = "X25519+Ed25519+AES-GCM-256+HKDF-SHA256";
+/// Algorithm identifier the SDK negotiates. The wire value matches the
+/// IDP's `SUPPORTED_ALGORITHMS` (a single-element list `["Ed25519"]`).
+/// Stored in `DeviceRecord.algorithm_type` so a future protocol bump
+/// (e.g. P-256) can coexist with this one.
+pub const ALGORITHM_ED25519: &str = "Ed25519";
 
 /// Phase A.3.1 — agent-controlled inputs to the dfp hash. The version
 /// suffix on `DFP_AGENT_BUI` lets future agent releases force re-enrollment
@@ -236,7 +238,7 @@ pub fn setup_device(
     use rand::RngCore;
     use sha2::{Digest, Sha256};
 
-    if algorithm != ALGORITHM_X25519 {
+    if algorithm != ALGORITHM_ED25519 {
         return Err(ZkaError::Invalid(format!(
             "unsupported algorithm: {algorithm}"
         )));
@@ -327,7 +329,7 @@ pub fn setup_device(
     let record = DeviceRecord {
         config_id: config_id.into(),
         email: user_id.into(),
-        algorithm_type: ALGORITHM_X25519.into(),
+        algorithm_type: ALGORITHM_ED25519.into(),
         uak_secret: [0u8; 32], // A.3.1 records don't keep the UAK
         peer_public: [0u8; 32],
         combinedprs: Vec::new(),
@@ -454,7 +456,7 @@ mod tests {
             "cfg",
             "user@example.com",
             "https://demo.example/",
-            super::ALGORITHM_X25519,
+            super::ALGORITHM_ED25519,
         )
         .unwrap();
 
@@ -509,7 +511,7 @@ mod tests {
         let legacy = super::DeviceRecord {
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
-            algorithm_type: super::ALGORITHM_X25519.into(),
+            algorithm_type: super::ALGORITHM_ED25519.into(),
             uak_secret: [42u8; 32],
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
@@ -532,7 +534,7 @@ mod tests {
             "test-cfg",
             "user@example.com",
             "https://example.com/",
-            super::ALGORITHM_X25519,
+            super::ALGORITHM_ED25519,
         )
         .expect("setup_device succeeds");
 
@@ -568,7 +570,7 @@ mod tests {
         let r = super::DeviceRecord {
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
-            algorithm_type: super::ALGORITHM_X25519.into(),
+            algorithm_type: super::ALGORITHM_ED25519.into(),
             uak_secret: [0u8; 32],
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
