@@ -33,6 +33,26 @@ export async function handleDeviceChallenge(challenge, config) {
     // when provided by the caller. Falls back to a local IndexedDB-backed
     // CryptoStorage otherwise.
     const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
+    // Phase A.3.1 — when the storage exposes executeChallenge, the agent
+    // signs the challenge with its stored Ed25519 secret. Skip the
+    // in-browser deriveSharedSecret + decrypt + sign chain entirely.
+    if (cryptoStorage.isRemote && typeof cryptoStorage.executeChallenge === "function") {
+        try {
+            const action = await cryptoStorage.executeChallenge(challenge, config);
+            return { success: true, action };
+        } catch (e) {
+            return {
+                success: false,
+                error: {
+                    type: "error",
+                    code: "internal_error",
+                    action: "abort",
+                    message: `Hawcx Desktop Agent device_challenge_full failed: ${e?.message ?? e}`,
+                    retryable: false,
+                },
+            };
+        }
+    }
     try {
         // Initialize storage
         await cryptoStorage.init();
@@ -269,6 +289,27 @@ export async function handleSetupDevice(setup, config) {
     // when provided by the caller. Falls back to a local IndexedDB-backed
     // CryptoStorage otherwise.
     const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
+    // Phase A.3.1 — when the storage exposes executeSetup, the agent owns
+    // the full setup_device flow. Skip the in-browser generateZkpMaterials
+    // path entirely and forward the agent's response straight into the
+    // SDK's send pipeline.
+    if (cryptoStorage.isRemote && typeof cryptoStorage.executeSetup === "function") {
+        try {
+            const action = await cryptoStorage.executeSetup(setup, config);
+            return { success: true, action };
+        } catch (e) {
+            return {
+                success: false,
+                error: {
+                    type: "error",
+                    code: "internal_error",
+                    action: "abort",
+                    message: `Hawcx Desktop Agent setup_device_full failed: ${e?.message ?? e}`,
+                    retryable: false,
+                },
+            };
+        }
+    }
     const normalizedUser = normalizeUserIdentifier(config.userIdentifier);
     try {
         // Check if crypto is supported

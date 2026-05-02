@@ -54,6 +54,15 @@ pub async fn run(state: AppState) -> Result<(), ServerError> {
         .route("/v1/uak_lookup", post(handlers::uak::lookup_handler))
         .route("/v1/uak_derive", post(handlers::uak::derive_handler))
         .route("/v1/uak_delete", post(handlers::uak::delete_handler))
+        // Phase A.3.1 — agent owns full setup_device + device_challenge.
+        .route(
+            "/v1/setup_device_full",
+            post(handlers::setup::setup_handler),
+        )
+        .route(
+            "/v1/device_challenge_full",
+            post(handlers::setup::challenge_handler),
+        )
         .with_state(state)
         .layer(cors);
 

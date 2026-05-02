@@ -73,6 +73,13 @@ pub trait KeyStore: Send + Sync {
     fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError>;
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError>;
 
+    /// Phase A.3.1 — read the (keyset, hindex, sk2) IDP-replay tuple
+    /// without firing Hello. TpmKeyStore reads the plaintext `.meta`
+    /// sidecar; DpapiKeyStore decrypts the per-user record (DPAPI is not
+    /// Hello-gated). Returns `None` when no record exists or the record
+    /// is pre-A.3.1 (no replay tuple stored).
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)>;
+
     /// List every enrolled account on disk for this Windows user. Used by the
     /// browser-side account picker (the "Sign in with Hawcx" multi-account
     /// flow). Returns empty Vec if no accounts are enrolled.
@@ -190,6 +197,21 @@ impl KeyStore for DpapiKeyStore {
         })
     }
 
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
+        // DPAPI is per-user-key, not Hello-gated. Decrypt and project.
+        let path = self.device_record_path(config_id, email);
+        if !path.is_file() {
+            return None;
+        }
+        let encrypted = read_file(&path).ok()?;
+        let plaintext = dpapi_decrypt(&encrypted).ok()?;
+        let record: DeviceRecord = serde_json::from_slice(&plaintext).ok()?;
+        if record.keyset_b64.is_empty() {
+            return None;
+        }
+        Some((record.keyset_b64, record.hindex_b64, record.sk2_b64))
+    }
+
     fn list_accounts(&self) -> Result<Vec<AccountSummary>, StoreError> {
         let dir = self.keys_dir.join("sdk");
         if !dir.is_dir() {
@@ -287,6 +309,16 @@ struct DeviceRecordMeta {
     algorithm: String,
     enrolled_at_ms: i64,
     expires_at_ms: i64,
+    /// Phase A.3.1 IDP-replay tuple. NON-SECRET — sent to the IDP at every
+    /// login. Stored in plaintext .meta sidecar so `lookup_handler` can
+    /// surface them without firing Hello (no wrap-key derivation needed).
+    /// Empty for pre-A.3.1 records.
+    #[serde(default)]
+    keyset_b64: String,
+    #[serde(default)]
+    hindex_b64: String,
+    #[serde(default)]
+    sk2_b64: String,
 }
 
 impl KeyStore for TpmKeyStore {
@@ -317,12 +349,17 @@ impl KeyStore for TpmKeyStore {
         write_file(&self.dev_path(config_id, email), &wrapped)?;
 
         // Plaintext metadata sidecar — no secrets, drives the picker.
+        // Phase A.3.1: also carries the IDP-replay tuple so `lookup_handler`
+        // can surface it without firing Hello.
         let meta = DeviceRecordMeta {
             config_id: record.config_id.clone(),
             email: record.email.clone(),
             algorithm: record.algorithm_type.clone(),
             enrolled_at_ms: record.enrolled_at_ms,
             expires_at_ms: record.expires_at_ms,
+            keyset_b64: record.keyset_b64.clone(),
+            hindex_b64: record.hindex_b64.clone(),
+            sk2_b64: record.sk2_b64.clone(),
         };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
         write_file(&self.meta_path(config_id, email), &meta_bytes)?;
@@ -352,6 +389,17 @@ impl KeyStore for TpmKeyStore {
             })?;
         }
         Ok(())
+    }
+
+    fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
+        // Read the plaintext .meta sidecar — no Hello, no wrap-key derive.
+        let path = self.meta_path(config_id, email);
+        let bytes = std::fs::read(&path).ok()?;
+        let meta: DeviceRecordMeta = serde_json::from_slice(&bytes).ok()?;
+        if meta.keyset_b64.is_empty() {
+            return None;
+        }
+        Some((meta.keyset_b64, meta.hindex_b64, meta.sk2_b64))
     }
 
     fn is_hello_gated(&self) -> bool {
@@ -546,6 +594,10 @@ mod tests {
             peer_public: [0u8; 32],
             combinedprs: Vec::new(),
             iv0: [0u8; 12],
+            ed25519_secret: [0u8; 32],
+            keyset_b64: String::new(),
+            hindex_b64: String::new(),
+            sk2_b64: String::new(),
             enrolled_at_ms: now_ms,
             expires_at_ms: 0,
         }

@@ -149,6 +149,24 @@ class HawcxAuthImpl {
     async loadDeviceCredentials(identifier) {
         try {
             await this.cryptoStorage.init();
+            // Phase A.3.1 — when the storage exposes loadCachedCredentials,
+            // the agent already cached the IDP-replay tuple at setup time.
+            // Skip the deriveSharedSecret / deriveHKDFBits chain entirely.
+            if (
+                this.cryptoStorage.isRemote &&
+                typeof this.cryptoStorage.loadCachedCredentials === "function"
+            ) {
+                const cached = await this.cryptoStorage.loadCachedCredentials(identifier);
+                if (cached) {
+                    return {
+                        keyset: cached.keyset,
+                        hindex: cached.hindex,
+                        sk2: cached.sk2,
+                    };
+                }
+                // Fall through to the legacy A.3 derive-on-demand path if no
+                // cached tuple (e.g. record was created before A.3.1 toggle).
+            }
             const recordKey = `${identifier}+${this.configId}`;
             const uakKey = `${recordKey}:uak`;
             this.logger.debug?.("[Client] Looking up device credentials", {
