@@ -210,144 +210,20 @@ function getEnrollArea() {
 
 const presence = HawcxDesktopPresence.create();
 
-// Phase A.2 — install the device-challenge / setup-device override hooks
-// the patched @hawcx/core looks for. The SDK calls these BEFORE its
-// in-browser handlers, so a successful return here means the agent fully
-// owned the response. Returning null/undefined would let the SDK fall back
-// to its IndexedDB-based path (we don't, but the hook design preserves
-// that escape hatch).
-async function isAgentReachable() {
-  try {
-    return await presence.isAvailable();
-  } catch {
-    return false;
-  }
-}
-
-// Phase A.2 status: the agent's `setup_device` / `device_challenge` hooks
-// below are FUNCTIONAL but NOT byte-exact with the SDK's hindex computation
-// (raw vs JWK-encoded peer pubkey, lowercasing, missing dfp). The IDP accepts
-// each enrollment for the current session but never marks the public key as
-// trusted, so MFA fires every login.
-//
-// Until the storage-proxy variant (Phase A.3) lands, leave the hooks UNINSTALLED
-// so the SDK does its own crypto in-browser using its byte-exact code path.
-// Then the IDP's "Bootstrapped? Yes" branch fires on subsequent logins as
-// expected, and the agent stays in the loop via the picker + Hello pre-gate
-// (Phase A.5) and TpmKeyStore for the few flows that still go through it.
-const ENABLE_AGENT_CRYPTO_HOOKS = false;
-
-const agentHooks = {
-  async device_challenge(challenge, config) {
-    if (!(await isAgentReachable())) return null; // browser fallback
-    const resp = await fetch('https://127.0.0.1:4443/v1/sdk_device_challenge', {
-      method: 'POST',
-      mode: 'cors',
-      credentials: 'omit',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: config.userIdentifier,
-        config_id: config.configId,
-        key_id: challenge.keyId,
-        challenge: challenge.challenge,
-        combinedsalt: challenge.combinedsalt,
-        domain: challenge.domain,
-      }),
-    });
-    if (!resp.ok) {
-      const body = await resp.json().catch(() => ({}));
-      const msg = body.message || body.error || `HTTP ${resp.status}`;
-      return {
-        success: false,
-        error: {
-          type: 'error',
-          code: body.error === 'DEVICE_NOT_REGISTERED' ? 'key_not_found' : 'internal_error',
-          action: 'abort',
-          message: `Hawcx Desktop Agent: ${msg}`,
-          retryable: false,
-        },
-      };
-    }
-    const json = await resp.json();
-    return {
-      success: true,
-      action: {
-        type: 'submit_signature',
-        keyId: json.key_id,
-        signature: json.signature,
-        mapp: json.mapp,
-      },
-    };
-  },
-
-  async setup_device(setup, config) {
-    if (!(await isAgentReachable())) return null;
-    const resp = await fetch('https://127.0.0.1:4443/v1/sdk_setup_device', {
-      method: 'POST',
-      mode: 'cors',
-      credentials: 'omit',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: config.userIdentifier,
-        config_id: config.configId,
-        domain: setup.domain,
-        algorithm: 'X25519+Ed25519+AES-GCM-256+HKDF-SHA256',
-      }),
-    });
-    if (!resp.ok) {
-      const body = await resp.json().catch(() => ({}));
-      const msg = body.message || body.error || `HTTP ${resp.status}`;
-      return {
-        success: false,
-        error: {
-          type: 'error',
-          code: 'internal_error',
-          action: 'abort',
-          message: `Hawcx Desktop Agent: ${msg}`,
-          retryable: false,
-        },
-      };
-    }
-    const json = await resp.json();
-    return {
-      success: true,
-      action: {
-        type: 'request_challenge',
-        keyset: json.keyset,
-        hindex: json.hindex,
-        sk2: json.sk2,
-      },
-    };
-  },
-};
-
-if (ENABLE_AGENT_CRYPTO_HOOKS) {
-  globalThis.__HAWCX_DEVICE_HANDLERS__ = agentHooks;
-} else {
-  // No hook installed → patched device-handler.js falls through to the SDK's
-  // native in-browser crypto + IndexedDB, which IS byte-exact and the IDP
-  // recognizes on next login (skipping MFA).
-}
-
-// Phase A.3 — when true, route the SDK's UAK reads/writes/derive through
-// the local agent over loopback. Default false until live-staging green
-// (see docs/superpowers/specs/2026-05-01-phase-a3-cryptostorage-proxy-design.md
-// §11). When false, SDK uses the original IndexedDB-backed CryptoStorage.
-const ENABLE_AGENT_CRYPTOSTORAGE = true;
-
-let cryptoStorage = undefined;
-if (ENABLE_AGENT_CRYPTOSTORAGE) {
-  const { createCryptoStorage } = await import('/vendor/hawcx-core/crypto/crypto-storage.js');
-  cryptoStorage = await createCryptoStorage({
-    agentBaseUrl: 'https://127.0.0.1:4443',
-    configId: window.__HAWCX_CONFIG_ID__,
-  });
-}
+// Phase A.3 — the SDK's UAK reads/writes/derive go through the local agent
+// over loopback. createCryptoStorage falls back to the original IndexedDB-
+// backed CryptoStorage when the agent is unreachable (e.g. on macOS, on a
+// Windows box without the agent installed, or while the agent is offline).
+const { createCryptoStorage } = await import('/vendor/hawcx-core/crypto/crypto-storage.js');
+const cryptoStorage = await createCryptoStorage({
+  agentBaseUrl: 'https://127.0.0.1:4443',
+  configId: window.__HAWCX_CONFIG_ID__,
+});
 
 const auth = createHawcxAuth({
   configId: window.__HAWCX_CONFIG_ID__,
   apiBase: window.__HAWCX_BASE_URL__,
-  ...(cryptoStorage ? { cryptoStorage } : {}),
+  cryptoStorage,
 });
 
 let agentUsedThisFlow = false;

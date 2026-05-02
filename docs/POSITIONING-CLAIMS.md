@@ -1,9 +1,8 @@
 # Positioning claims — what's true today, what's true at GA
 
-A claim-by-claim ledger for security-architect and CISO reads. Each row maps a piece of marketing copy to the code path or doc section that backs it, plus an honest "today" vs "GA" delta so the buyer's security team doesn't catch a gap during diligence.
+A claim-by-claim ledger for security-architect and CISO reads. Each row maps a piece of marketing copy to the code path or doc section that backs it, plus an honest delta so the buyer's security team doesn't catch a gap during diligence.
 
-> "Today" = master branch as of 2026-05-01 (Phase A.6 + Phase A.2 vendored hooks-off).
-> "GA" = post-Phase A.3 (`CryptoStorage` proxy fork, byte-exact crypto in Rust, agent as canonical UAK store).
+> Status reflects `main` as of 2026-05-01, with Phase A.3 shipped: agent is the canonical UAK store, vendored fork patches landed, `ENABLE_AGENT_CRYPTOSTORAGE` is on by default with graceful IndexedDB fallback.
 
 ---
 
@@ -11,11 +10,9 @@ A claim-by-claim ledger for security-architect and CISO reads. Each row maps a p
 
 | | Status | Backing |
 |---|---|---|
-| **Today** | ✅ True | Agent persists a `DeviceRecord` (X25519 + Ed25519) wrapped by an AES-GCM-256 key derived from a deterministic RSA-2048 signature performed by a Hello-gated `KeyCredentialManager` credential. Source: [`agent/src-tauri/src/tpm.rs`](../agent/src-tauri/src/tpm.rs), [`agent/src-tauri/src/storage.rs::TpmKeyStore`](../agent/src-tauri/src/storage.rs). Threat-model coverage: [`docs/SECURITY-ARCHITECTURE.md §5.3`](SECURITY-ARCHITECTURE.md), §7.1, §7.2. |
-| **GA** | ✅ True (broader) | Same TPM binding, but the Hawcx UAK itself lives only in the agent — no IndexedDB copy, no WebCrypto in-browser keypair. Survives Incognito, browser-data wipes, profile resets. Source: [`docs/SECURITY-ARCHITECTURE.md §11`](SECURITY-ARCHITECTURE.md). |
+| **Today** | ✅ True | The Hawcx UAK lives only in the agent's TPM-wrapped storage (DPAPI fallback for non-TPM machines) — no IndexedDB copy, no WebCrypto in-browser keypair. Survives Incognito, browser-data wipes, profile resets. The wrap key is derived from a deterministic RSA-2048 signature performed by a Hello-gated `KeyCredentialManager` credential. Source: [`agent/src-tauri/src/handlers/uak.rs`](../agent/src-tauri/src/handlers/uak.rs), [`agent/src-tauri/src/tpm.rs`](../agent/src-tauri/src/tpm.rs), [`agent/src-tauri/src/storage.rs::TpmKeyStore`](../agent/src-tauri/src/storage.rs). Threat-model coverage: [`docs/SECURITY-ARCHITECTURE.md §5.3`](SECURITY-ARCHITECTURE.md), §7.1, §7.2, §11. |
 
-**Safe phrasing today:** "Windows Hello-gated, TPM-wrapped device record bound to the Hawcx ZKA credential."
-**Safe phrasing at GA:** "Hawcx ZKA credential lives in the TPM, gated by Windows Hello. The credential never leaves the device."
+**Safe phrasing:** "Hawcx ZKA credential lives in the TPM, gated by Windows Hello. The credential never leaves the device."
 
 ---
 
@@ -23,11 +20,9 @@ A claim-by-claim ledger for security-architect and CISO reads. Each row maps a p
 
 | | Status | Backing |
 |---|---|---|
-| **Today** | 🟡 Partial | The agent's `DeviceRecord` is non-exportable (TPM credential is non-extractable; DPAPI is per-user). But the IDP-trusted UAK is still WebCrypto + IndexedDB and is *not* hardware-bound — phishing resistance there is browser-class, not TPM-class. The Hello pre-gate raises the bar but doesn't close the gap. |
-| **GA** | ✅ True | Post-A.3 the UAK is the TPM-wrapped key. Signature requires a live Hello gesture; remote signing without local presence is impossible. Equivalent to FIDO2 hardware-key UV under WebAuthn AAL3 guidance. |
+| **Today** | ✅ True | Post-A.3 the IDP-trusted UAK lives only in the agent's TPM-wrapped storage (DPAPI fallback for non-TPM machines). Every signature requires a live Windows Hello gesture; remote signing without local presence is impossible. Equivalent to FIDO2 hardware-key UV under WebAuthn AAL3 guidance. |
 
-**Safe phrasing today:** "Phishing-resistant Hello gate over a hardware-rooted device record."
-**Safe phrasing at GA:** "Phishing-resistant by construction: the credential is non-exportable and signature requires Windows Hello on this device."
+**Safe phrasing:** "Phishing-resistant by construction: the credential is non-exportable and signature requires Windows Hello on this device."
 
 ---
 
@@ -135,20 +130,20 @@ This is a *strong* differentiator that the original brief understated.
 
 ## At-a-glance defensibility matrix
 
-| Claim | Today | At GA |
-|---|---|---|
-| Hello-gated, TPM-wrapped device record | ✅ | ✅ |
-| Hardware-bound credential the IDP trusts | 🟡 (parallel) | ✅ (canonical) |
-| Phishing-resistant by construction | 🟡 | ✅ |
-| AAL3-track posture | 🟡 | 🟡 (needs control map) |
-| OIDC/SAML federation, no MS lock-in | ✅ | ✅ |
-| DPoP token-binding at issuance | 🔭 | ✅ |
-| Zero-touch enrollment (Hello-only) | 🟡 (1 OTP first-touch) | 🟡 (same) |
-| Multi-tenant on one human | ✅ | ✅ |
-| Per-Windows-user isolation | ✅ | ✅ |
-| Loopback-only network surface | ✅ | ✅ |
-| OPA / Rego enforcement on desktop | 🟡 (via IDP) | 🟡 (via IDP) |
-| SOC 2 audit-log continuity | ✅ | ✅ |
+| Claim | Status |
+|---|---|
+| Hello-gated, TPM-wrapped device record | ✅ |
+| Hardware-bound credential the IDP trusts (canonical UAK in agent) | ✅ |
+| Phishing-resistant by construction | ✅ |
+| AAL3-track posture | 🟡 (needs control map) |
+| OIDC/SAML federation, no MS lock-in | ✅ |
+| DPoP token-binding at issuance | 🔭 |
+| Zero-touch enrollment (Hello-only) | 🟡 (1 OTP first-touch) |
+| Multi-tenant on one human | ✅ |
+| Per-Windows-user isolation | ✅ |
+| Loopback-only network surface | ✅ |
+| OPA / Rego enforcement on desktop | 🟡 (via IDP) |
+| SOC 2 audit-log continuity | ✅ |
 
 Legend: ✅ defensible as written · 🟡 defensible with the framing in the corresponding section above · 🔭 roadmap, do not claim today.
 
@@ -156,6 +151,6 @@ Legend: ✅ defensible as written · 🟡 defensible with the framing in the cor
 
 ## Recommended use of this sheet
 
-- **Sales conversations:** lead with rows 1, 4, 7, 8, 9 — those are unambiguous wins today and read clean to a security reviewer.
-- **Architect deep-dives:** be ready to walk through rows 2, 3, 5 with the "today vs. GA" framing — over-claiming on phishing-resistance or AAL3 will draw friction that the careful framing avoids.
-- **Roadmap conversations:** rows 5 (DPoP) and 1/2 at GA scope are where the desktop story matures. Frame Phase A.3 as the unlock for the boldest claims, not a precondition for the value today.
+- **Sales conversations:** lead with rows 1, 2, 4, 7, 8, 9 — unambiguous wins that read clean to a security reviewer.
+- **Architect deep-dives:** be ready to walk through rows 3 and 6 with the careful framing in their sections — AAL3 needs a control-mapping addendum, DPoP is roadmap.
+- **Roadmap conversations:** row 5 (DPoP) is where the desktop story extends next; Phase A.3 unlocked the credential model that DPoP token-binding will plug into.

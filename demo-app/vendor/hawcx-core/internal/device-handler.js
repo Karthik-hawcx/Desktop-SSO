@@ -29,29 +29,6 @@ function buildUakKey(configId, userIdentifier) {
  * @returns Either a submit_signature action or an error prompt
  */
 export async function handleDeviceChallenge(challenge, config) {
-    // Phase A.2 — Hawcx Desktop Agent override hook.
-    // If a host page registered globalThis.__HAWCX_DEVICE_HANDLERS__.device_challenge,
-    // delegate the challenge to it (the agent's TPM-backed handler). The hook
-    // returns either a submit_signature-shaped action or an error prompt.
-    if (typeof globalThis !== "undefined"
-        && globalThis.__HAWCX_DEVICE_HANDLERS__
-        && typeof globalThis.__HAWCX_DEVICE_HANDLERS__.device_challenge === "function") {
-        try {
-            const result = await globalThis.__HAWCX_DEVICE_HANDLERS__.device_challenge(challenge, config);
-            if (result) return result;
-        } catch (e) {
-            return {
-                success: false,
-                error: {
-                    type: "error",
-                    code: "internal_error",
-                    action: "abort",
-                    message: `Hawcx Desktop Agent device-challenge handler failed: ${e?.message ?? e}`,
-                    retryable: false,
-                },
-            };
-        }
-    }
     // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
     // when provided by the caller. Falls back to a local IndexedDB-backed
     // CryptoStorage otherwise.
@@ -288,26 +265,6 @@ function buildRecordKey(configId, userIdentifier) {
  * @returns Either a request_challenge action or an error prompt
  */
 export async function handleSetupDevice(setup, config) {
-    // Phase A.2 — agent override hook for enrollment.
-    if (typeof globalThis !== "undefined"
-        && globalThis.__HAWCX_DEVICE_HANDLERS__
-        && typeof globalThis.__HAWCX_DEVICE_HANDLERS__.setup_device === "function") {
-        try {
-            const result = await globalThis.__HAWCX_DEVICE_HANDLERS__.setup_device(setup, config);
-            if (result) return result;
-        } catch (e) {
-            return {
-                success: false,
-                error: {
-                    type: "error",
-                    code: "internal_error",
-                    action: "abort",
-                    message: `Hawcx Desktop Agent setup-device handler failed: ${e?.message ?? e}`,
-                    retryable: false,
-                },
-            };
-        }
-    }
     // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
     // when provided by the caller. Falls back to a local IndexedDB-backed
     // CryptoStorage otherwise.
