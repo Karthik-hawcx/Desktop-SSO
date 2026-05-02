@@ -52,7 +52,10 @@ export async function handleDeviceChallenge(challenge, config) {
             };
         }
     }
-    const cryptoStorage = new CryptoStorage();
+    // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
+    // when provided by the caller. Falls back to a local IndexedDB-backed
+    // CryptoStorage otherwise.
+    const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
     try {
         // Initialize storage
         await cryptoStorage.init();
@@ -277,7 +280,10 @@ export async function handleSetupDevice(setup, config) {
             };
         }
     }
-    const cryptoStorage = new CryptoStorage();
+    // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
+    // when provided by the caller. Falls back to a local IndexedDB-backed
+    // CryptoStorage otherwise.
+    const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
     const normalizedUser = normalizeUserIdentifier(config.userIdentifier);
     try {
         // Check if crypto is supported
@@ -340,7 +346,7 @@ export async function handleSetupDevice(setup, config) {
             };
         }
         // Generate ZKP materials (keyset, hindex, wrapped keys)
-        const materials = await generateZkpMaterials(normalizedUser, setup.domain);
+        const materials = await generateZkpMaterials(normalizedUser, setup.domain, cryptoStorage);
         const uakKey = buildUakKey(config.configId, normalizedUser);
         // Phase A.3: when CryptoStorage is remote, the agent persists the UAK
         // during the prior createAndPersistUak step inside generateZkpMaterials.

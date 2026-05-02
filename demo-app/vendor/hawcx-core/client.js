@@ -377,6 +377,7 @@ class HawcxAuthImpl {
         const result = await handleDeviceChallenge(challenge, {
             configId: this.configId,
             userIdentifier: this.currentIdentifier,
+            cryptoStorage: this.cryptoStorage,
         });
         if (result.success) {
             return this.send(result.action);
@@ -423,6 +424,7 @@ class HawcxAuthImpl {
         const result = await handleSetupDevice(setup, {
             configId: this.configId,
             userIdentifier: this.currentIdentifier,
+            cryptoStorage: this.cryptoStorage,
         });
         if (result.success) {
             return this.send(result.action);
