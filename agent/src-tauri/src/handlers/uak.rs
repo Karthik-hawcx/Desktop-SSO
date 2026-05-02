@@ -144,10 +144,29 @@ fn chrono_now_ms() -> i64 {
 }
 
 pub async fn lookup_handler(
-    State(_state): State<AppState>,
-    Json(_req): Json<LookupRequest>,
+    State(state): State<AppState>,
+    Json(req): Json<LookupRequest>,
 ) -> Result<Json<LookupResponse>, AgentError> {
-    Err(AgentError::Internal("uak_lookup not implemented yet".into()))
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    match state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+    {
+        Ok(record) => {
+            let public_x25519 = X25519Public::from(&X25519Secret::from(record.uak_secret));
+            let jwk = x25519_public_to_jwk(&public_x25519.to_bytes());
+            Ok(Json(LookupResponse::Found {
+                exists: true,
+                public_jwk: jwk,
+            }))
+        }
+        Err(_) => Ok(Json(LookupResponse::NotFound { exists: false })),
+    }
 }
 
 pub async fn derive_handler(
@@ -191,6 +210,57 @@ mod tests {
             },
             tmp,
         )
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_exists_after_create() {
+        let (state, _tmp) = test_state();
+        let _ = create_handler(
+            State(state.clone()),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .expect("create");
+
+        let resp = lookup_handler(
+            State(state.clone()),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .expect("lookup");
+        match resp.0 {
+            LookupResponse::Found { exists, public_jwk } => {
+                assert!(exists);
+                let raw = crate::zka::x25519_public_from_jwk(&public_jwk).unwrap();
+                assert_eq!(raw.len(), 32);
+            }
+            LookupResponse::NotFound { .. } => panic!("expected Found"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_not_found_for_unknown_email() {
+        let (state, _tmp) = test_state();
+        let resp = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "ghost@example.com".into(),
+            }),
+        )
+        .await
+        .expect("lookup");
+        match resp.0 {
+            LookupResponse::NotFound { exists } => assert!(!exists),
+            LookupResponse::Found { .. } => panic!("expected NotFound"),
+        }
     }
 
     #[tokio::test]
