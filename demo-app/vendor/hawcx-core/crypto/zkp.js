@@ -8,6 +8,18 @@ export { getDeviceInfo, buildInfoString, formatAlgorithmString, } from "../infra
 import { NativeWebCryptoService } from "../infrastructure/crypto/native-web-crypto-service.js";
 // Create a shared crypto service instance for ZKP operations
 const cryptoService = new NativeWebCryptoService();
+
+/**
+ * Phase A.3 — match `buildUakKey` from internal/device-handler.js exactly.
+ * The SDK's UAK key is a single string that round-trips through
+ * `RemoteCryptoStorage._emailFromKey` to the agent. All call sites
+ * (createAndPersistUak / deriveSk0Sk2 / device-handler's saveUakKeyPair /
+ * getUakKeyPair / clearAllForIdentifier) must produce the identical
+ * string or the agent stores under one key and looks up under another.
+ */
+function buildRemoteUakKey(configId, normalizedUserid) {
+    return `${normalizedUserid}+${configId}:uak`;
+}
 /**
  * Generate device fingerprint
  */
@@ -79,7 +91,7 @@ export async function generateZkpMaterials(userid, domain, cryptoStorage) {
     // (device-handler.js) that are already gated on isRemote don't crash.
     let uakPair;
     if (isRemote) {
-        const uakKey = `${cryptoStorage.configId}/${normalizedUserid}`;
+        const uakKey = buildRemoteUakKey(cryptoStorage.configId, normalizedUserid);
         const created = await cryptoStorage.createAndPersistUak(uakKey, domain);
         uakPair = { __remote: true, public_jwk: created.public_jwk };
     } else {
@@ -98,14 +110,14 @@ export async function generateZkpMaterials(userid, domain, cryptoStorage) {
     // Step 3+5: Derive shared secret + sk0 + sk2. Remote and local paths
     // produce byte-identical sk0/sk2/ss_bits — the agent's derive_sk0_sk2
     // helper uses the same HKDF info strings WebCrypto uses here.
-    let ss;       // CryptoKey for the local path; not used in remote path
+    let ss;       // HKDF CryptoKey — required by the unconditional sk1 derive below
     let ssBits;   // raw 32 bytes — fed into generateHashIndex
     let sk0;      // CryptoKey for AES-GCM wrap
     let sk2;      // CryptoKey for AES-GCM wrap
     let sk2Bits;  // raw 32 bytes
     let hdsBits;  // raw 32 bytes
     if (isRemote) {
-        const uakKey = `${cryptoStorage.configId}/${normalizedUserid}`;
+        const uakKey = buildRemoteUakKey(cryptoStorage.configId, normalizedUserid);
         const derived = await cryptoStorage.deriveSk0Sk2(uakKey, peerPublicKeyJWK, salt0, salt1);
         ssBits = derived.ss_bits.buffer.slice(
             derived.ss_bits.byteOffset,
@@ -129,17 +141,20 @@ export async function generateZkpMaterials(userid, domain, cryptoStorage) {
             false,
             ["encrypt", "decrypt"]
         );
-        // hdsBits = HKDF(ss, salt2, "HDS", 32) — done locally with raw ss.
-        const ssKey = await crypto.subtle.importKey(
+        // ss as HKDF CryptoKey — needed by the unconditional sk1 derive at
+        // line ~163 (cryptoService.deriveHKDFKey(ss, …)) and by the local
+        // hdsBits derive that follows.
+        ss = await crypto.subtle.importKey(
             "raw",
             derived.ss_bits,
             { name: "HKDF" },
             false,
-            ["deriveBits"]
+            ["deriveBits", "deriveKey"]
         );
+        // hdsBits = HKDF(ss, salt2, "HDS", 32) — done locally with raw ss.
         hdsBits = await crypto.subtle.deriveBits(
             { name: "HKDF", hash: "SHA-256", salt: salt2, info: enc.encode("HDS") },
-            ssKey,
+            ss,
             256
         );
     } else {

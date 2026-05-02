@@ -341,10 +341,19 @@ export class RemoteCryptoStorage {
         if (typeof this._localForDeviceRecord.clearAllForIdentifier === "function") {
             await this._localForDeviceRecord.clearAllForIdentifier(identifier, configId);
         }
+        const cfg = configId ?? this.configId;
+        // Construct the same composite key that create/lookup paths use,
+        // matching `buildUakKey` from internal/device-handler.js
+        // (`<normalizedUser>+<configId>:uak`). Without this, the agent
+        // stored under that composite key but the delete call would send
+        // the bare identifier and the agent would silently return
+        // not_found, leaking the UAK record on sign-out.
+        const normalizedIdentifier = String(identifier).trim().toLowerCase();
+        const compositeKey = `${normalizedIdentifier}+${cfg}:uak`;
         try {
             await this._post("/v1/uak_delete", {
-                config_id: configId ?? this.configId,
-                email: String(identifier),
+                config_id: cfg,
+                email: compositeKey,
             });
         } catch (e) {
             console.warn("[RemoteCryptoStorage] uak_delete during clearAllForIdentifier failed:", e);
