@@ -8,6 +8,18 @@ export { getDeviceInfo, buildInfoString, formatAlgorithmString, } from "../infra
 import { NativeWebCryptoService } from "../infrastructure/crypto/native-web-crypto-service.js";
 // Create a shared crypto service instance for ZKP operations
 const cryptoService = new NativeWebCryptoService();
+
+/**
+ * Phase A.3 — match `buildUakKey` from internal/device-handler.js exactly.
+ * The SDK's UAK key is a single string that round-trips through
+ * `RemoteCryptoStorage._emailFromKey` to the agent. All call sites
+ * (createAndPersistUak / deriveSk0Sk2 / device-handler's saveUakKeyPair /
+ * getUakKeyPair / clearAllForIdentifier) must produce the identical
+ * string or the agent stores under one key and looks up under another.
+ */
+function buildRemoteUakKey(configId, normalizedUserid) {
+    return `${normalizedUserid}+${configId}:uak`;
+}
 /**
  * Generate device fingerprint
  */
@@ -64,29 +76,95 @@ export function randomBytes(length) {
 export async function detectAlgorithm() {
     return cryptoService.detectAlgorithm();
 }
-export async function generateZkpMaterials(userid, domain) {
+export async function generateZkpMaterials(userid, domain, cryptoStorage) {
     const normalizedUserid = normalizeUserIdentifier(userid);
     const algorithmInfo = await cryptoService.detectAlgorithm();
     const { getDeviceInfo } = await import("../infrastructure/crypto/utils.js");
     const deviceInfo = getDeviceInfo();
     const enc = new TextEncoder();
-    // Step 1: Generate UAK (User App Key) - non-extractable
-    const uakPair = await cryptoService.generateUAK(algorithmInfo.dhAlgorithm, algorithmInfo.dhCurve);
+
+    const isRemote = !!(cryptoStorage && cryptoStorage.isRemote);
+
+    // Step 1: Generate UAK. When remote, the agent owns the keypair and
+    // performs the X25519 ECDH inside uak_derive — the SDK never sees the
+    // private bytes. uakPair stays as a placeholder so downstream callers
+    // (device-handler.js) that are already gated on isRemote don't crash.
+    let uakPair;
+    if (isRemote) {
+        const uakKey = buildRemoteUakKey(cryptoStorage.configId, normalizedUserid);
+        const created = await cryptoStorage.createAndPersistUak(uakKey, domain);
+        uakPair = { __remote: true, public_jwk: created.public_jwk };
+    } else {
+        uakPair = await cryptoService.generateUAK(algorithmInfo.dhAlgorithm, algorithmInfo.dhCurve);
+    }
+
     // Step 2: Generate ephemeral peer key pair
     const peerKeyPair = await cryptoService.generatePeerKeyPair(algorithmInfo.dhAlgorithm, algorithmInfo.dhCurve);
     const peerPublicKeyJWK = await crypto.subtle.exportKey("jwk", peerKeyPair.publicKey);
-    // Step 3: Derive shared secret
-    const ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerKeyPair.publicKey);
-    const ssBits = await cryptoService.deriveSharedSecretBits(uakPair.privateKey, peerKeyPair.publicKey, 256);
-    // Step 4: Generate salts
+
+    // Step 4 (out-of-order): Generate salts. Needed before sk0/sk2 derive.
     const salt0 = cryptoService.randomBytes(32);
     const salt1 = cryptoService.randomBytes(32);
     const salt2 = cryptoService.randomBytes(32);
-    // Step 5: Derive keys
-    const sk0 = await cryptoService.deriveHKDFKey(ss, salt0, enc.encode("Symmetrickey0"), 256);
-    const sk2 = await cryptoService.deriveHKDFKey(ss, salt1, enc.encode("Symmetrickey2"), 256);
-    const sk2Bits = await cryptoService.deriveHKDFBits(ss, salt1, enc.encode("Symmetrickey2"), 256);
-    const hdsBits = await cryptoService.deriveHKDFBits(ss, salt2, enc.encode("HDS"), 256);
+
+    // Step 3+5: Derive shared secret + sk0 + sk2. Remote and local paths
+    // produce byte-identical sk0/sk2/ss_bits — the agent's derive_sk0_sk2
+    // helper uses the same HKDF info strings WebCrypto uses here.
+    let ss;       // HKDF CryptoKey — required by the unconditional sk1 derive below
+    let ssBits;   // raw 32 bytes — fed into generateHashIndex
+    let sk0;      // CryptoKey for AES-GCM wrap
+    let sk2;      // CryptoKey for AES-GCM wrap
+    let sk2Bits;  // raw 32 bytes
+    let hdsBits;  // raw 32 bytes
+    if (isRemote) {
+        const uakKey = buildRemoteUakKey(cryptoStorage.configId, normalizedUserid);
+        const derived = await cryptoStorage.deriveSk0Sk2(uakKey, peerPublicKeyJWK, salt0, salt1);
+        ssBits = derived.ss_bits.buffer.slice(
+            derived.ss_bits.byteOffset,
+            derived.ss_bits.byteOffset + derived.ss_bits.byteLength
+        );
+        sk2Bits = derived.sk2.buffer.slice(
+            derived.sk2.byteOffset,
+            derived.sk2.byteOffset + derived.sk2.byteLength
+        );
+        sk0 = await crypto.subtle.importKey(
+            "raw",
+            derived.sk0,
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+        );
+        sk2 = await crypto.subtle.importKey(
+            "raw",
+            derived.sk2,
+            { name: "AES-GCM", length: 256 },
+            false,
+            ["encrypt", "decrypt"]
+        );
+        // ss as HKDF CryptoKey — needed by the unconditional sk1 derive at
+        // line ~163 (cryptoService.deriveHKDFKey(ss, …)) and by the local
+        // hdsBits derive that follows.
+        ss = await crypto.subtle.importKey(
+            "raw",
+            derived.ss_bits,
+            { name: "HKDF" },
+            false,
+            ["deriveBits", "deriveKey"]
+        );
+        // hdsBits = HKDF(ss, salt2, "HDS", 32) — done locally with raw ss.
+        hdsBits = await crypto.subtle.deriveBits(
+            { name: "HKDF", hash: "SHA-256", salt: salt2, info: enc.encode("HDS") },
+            ss,
+            256
+        );
+    } else {
+        ss = await cryptoService.deriveSharedSecret(uakPair.privateKey, peerKeyPair.publicKey);
+        ssBits = await cryptoService.deriveSharedSecretBits(uakPair.privateKey, peerKeyPair.publicKey, 256);
+        sk0 = await cryptoService.deriveHKDFKey(ss, salt0, enc.encode("Symmetrickey0"), 256);
+        sk2 = await cryptoService.deriveHKDFKey(ss, salt1, enc.encode("Symmetrickey2"), 256);
+        sk2Bits = await cryptoService.deriveHKDFBits(ss, salt1, enc.encode("Symmetrickey2"), 256);
+        hdsBits = await cryptoService.deriveHKDFBits(ss, salt2, enc.encode("HDS"), 256);
+    }
     const HDS = new Uint8Array(hdsBits);
     // Step 6: Generate Ed25519 signing key pair
     const signingPair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);

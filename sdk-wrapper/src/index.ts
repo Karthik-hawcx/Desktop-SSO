@@ -23,6 +23,8 @@ import {
 import { AccountSummary, PresenceResult } from './types.js';
 
 export type { AccountSummary, PresenceResult } from './types.js';
+export { AgentCryptoStorage } from './crypto-storage.js';
+export type { AgentCryptoStorageOptions, JwkX25519 } from './crypto-storage.js';
 
 export class HawcxDesktopPresence {
   private constructor() {}

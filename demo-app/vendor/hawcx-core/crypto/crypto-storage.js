@@ -256,3 +256,168 @@ export function encodeBytes(bytes) {
     const array = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     return toBase64(array);
 }
+
+// ---------------------------------------------------------------------------
+// Phase A.3 — RemoteCryptoStorage proxies the SDK's UAK lifecycle and
+// X25519+HKDF derivation onto the local Hawcx Desktop Agent over loopback
+// HTTPS. The UAK private bytes never leave the agent (TPM-wrapped on
+// Windows; DPAPI fallback). The SDK-side DeviceRecord (encrypted keyset
+// blob from the IDP) still lives in IndexedDB — we delegate to a nested
+// CryptoStorage for that.
+// ---------------------------------------------------------------------------
+
+export class RemoteCryptoStorage {
+    constructor({ agentBaseUrl, configId }) {
+        this.agentBaseUrl = agentBaseUrl;
+        this.configId = configId;
+        this.isRemote = true;
+        this._localForDeviceRecord = new CryptoStorage();
+    }
+
+    async init() {
+        return this._localForDeviceRecord.init();
+    }
+
+    isPersistent() {
+        return this._localForDeviceRecord.isPersistent();
+    }
+
+    async saveDeviceRecord(record) {
+        return this._localForDeviceRecord.saveDeviceRecord(record);
+    }
+
+    async getDeviceRecord(key) {
+        return this._localForDeviceRecord.getDeviceRecord(key);
+    }
+
+    async saveUakKeyPair(_key, _keyPair) {
+        throw new Error(
+            "RemoteCryptoStorage: UAK keypair lifecycle is owned by the agent. " +
+                "Call createAndPersistUak instead."
+        );
+    }
+
+    async getUakKeyPair(key) {
+        const email = this._emailFromKey(key);
+        const resp = await this._post("/v1/uak_lookup", {
+            config_id: this.configId,
+            email,
+        });
+        if (!resp.exists) return null;
+        return { remote: true, configId: this.configId, email, public_jwk: resp.public_jwk };
+    }
+
+    async deleteUakKeyPair(key) {
+        const email = this._emailFromKey(key);
+        await this._post("/v1/uak_delete", { config_id: this.configId, email });
+    }
+
+    async createAndPersistUak(key, domain) {
+        const email = this._emailFromKey(key);
+        return this._post("/v1/uak_create", {
+            config_id: this.configId,
+            email,
+            domain: domain ?? "",
+        });
+    }
+
+    async deriveSk0Sk2(key, peerPublicJwk, salt0, salt1) {
+        const email = this._emailFromKey(key);
+        const resp = await this._post("/v1/uak_derive", {
+            config_id: this.configId,
+            email,
+            peer_public_jwk: peerPublicJwk,
+            salt0: b64uEncode(salt0),
+            salt1: b64uEncode(salt1),
+        });
+        return {
+            sk0: b64uDecode(resp.sk0),
+            sk2: b64uDecode(resp.sk2),
+            ss_bits: b64uDecode(resp.ss_bits),
+        };
+    }
+
+    async clearAllForIdentifier(identifier, configId) {
+        if (typeof this._localForDeviceRecord.clearAllForIdentifier === "function") {
+            await this._localForDeviceRecord.clearAllForIdentifier(identifier, configId);
+        }
+        const cfg = configId ?? this.configId;
+        // Construct the same composite key that create/lookup paths use,
+        // matching `buildUakKey` from internal/device-handler.js
+        // (`<normalizedUser>+<configId>:uak`). Without this, the agent
+        // stored under that composite key but the delete call would send
+        // the bare identifier and the agent would silently return
+        // not_found, leaking the UAK record on sign-out.
+        const normalizedIdentifier = String(identifier).trim().toLowerCase();
+        const compositeKey = `${normalizedIdentifier}+${cfg}:uak`;
+        try {
+            await this._post("/v1/uak_delete", {
+                config_id: cfg,
+                email: compositeKey,
+            });
+        } catch (e) {
+            console.warn("[RemoteCryptoStorage] uak_delete during clearAllForIdentifier failed:", e);
+        }
+    }
+
+    async isReachable() {
+        try {
+            const r = await fetch(`${this.agentBaseUrl}/v1/health`, {
+                method: "GET",
+                mode: "cors",
+                credentials: "omit",
+            });
+            return r.ok;
+        } catch {
+            return false;
+        }
+    }
+
+    _emailFromKey(key) {
+        return String(key);
+    }
+
+    async _post(path, body) {
+        const resp = await fetch(`${this.agentBaseUrl}${path}`, {
+            method: "POST",
+            mode: "cors",
+            credentials: "omit",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        if (!resp.ok) {
+            const detail = await resp.json().catch(() => ({}));
+            throw new Error(
+                `Hawcx Agent ${path} failed: HTTP ${resp.status} ${detail.error ?? ""} ${detail.message ?? ""}`.trim()
+            );
+        }
+        return resp.json();
+    }
+}
+
+function b64uEncode(bytes) {
+    let s = "";
+    for (const b of bytes) s += String.fromCharCode(b);
+    return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function b64uDecode(s) {
+    const pad = s.length % 4;
+    const padded = pad ? s + "=".repeat(4 - pad) : s;
+    const decoded = atob(padded.replace(/-/g, "+").replace(/_/g, "/"));
+    const out = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) out[i] = decoded.charCodeAt(i);
+    return out;
+}
+
+/**
+ * Factory: returns a RemoteCryptoStorage when the agent is reachable, else
+ * the original IndexedDB-backed CryptoStorage.
+ */
+export async function createCryptoStorage(opts = {}) {
+    const { agentBaseUrl, configId } = opts;
+    if (agentBaseUrl) {
+        const remote = new RemoteCryptoStorage({ agentBaseUrl, configId });
+        if (await remote.isReachable()) return remote;
+    }
+    return new CryptoStorage();
+}

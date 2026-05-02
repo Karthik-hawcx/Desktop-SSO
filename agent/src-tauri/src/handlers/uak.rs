@@ -1,0 +1,479 @@
+// Phase A.3 — UAK proxy endpoints. The SDK's CryptoStorage forwards UAK
+// keypair lifecycle and X25519+HKDF derivation to the agent over loopback
+// HTTPS. The UAK private bytes are persisted in DPAPI/TPM-wrapped storage
+// and never returned to the SDK.
+//
+// Endpoints:
+//   POST /v1/uak_create  — generate + persist; return public JWK
+//   POST /v1/uak_lookup  — metadata only (does the record exist?)
+//   POST /v1/uak_derive  — Hello-gated; X25519 ECDH + HKDF; return sk0+sk2+ss_bits
+//   POST /v1/uak_delete  — remove record (no Hello — see spec §5.4)
+
+use axum::extract::State;
+use axum::Json;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+use x25519_dalek::{PublicKey as X25519Public, StaticSecret as X25519Secret};
+
+use crate::biometric::{self, BiometricError};
+use crate::error::AgentError;
+use crate::state::AppState;
+use crate::zka::{
+    derive_sk0_sk2, x25519_public_from_jwk, x25519_public_to_jwk, DeviceRecord, X25519Jwk,
+    ALGORITHM_X25519,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRequest {
+    pub config_id: String,
+    pub email: String,
+    pub domain: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateResponse {
+    pub public_jwk: X25519Jwk,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LookupRequest {
+    pub config_id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum LookupResponse {
+    Found { exists: bool, public_jwk: X25519Jwk },
+    NotFound { exists: bool },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeriveRequest {
+    pub config_id: String,
+    pub email: String,
+    pub peer_public_jwk: X25519Jwk,
+    pub salt0: String,
+    pub salt1: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeriveResponse {
+    pub sk0: String,
+    pub sk2: String,
+    pub ss_bits: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteRequest {
+    pub config_id: String,
+    pub email: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteResponse {
+    pub deleted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+pub async fn create_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CreateRequest>,
+) -> Result<Json<CreateResponse>, AgentError> {
+    if req.email.trim().is_empty() {
+        return Err(AgentError::BadRequest("email is required".into()));
+    }
+    if req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest("config_id is required".into()));
+    }
+
+    tracing::info!(
+        email = %req.email,
+        config_id = %req.config_id,
+        "Creating UAK record"
+    );
+
+    // Fresh X25519 keypair. Ed25519 fields stay zero — the SDK still owns
+    // signing-key derivation post-A.3 (see spec §3 "Agent record ↔ UAK").
+    let uak_secret = X25519Secret::random_from_rng(OsRng);
+    let uak_public = X25519Public::from(&uak_secret);
+    let public_bytes = uak_public.to_bytes();
+
+    // The agent's DeviceRecord doesn't carry domain — it's keyed on
+    // (config_id, email) and the SDK can re-supply domain at derive time.
+    // We accept domain in the request for symmetry with the SDK's
+    // setup_device flow but don't persist it.
+    let _ = &req.domain;
+    let record = DeviceRecord {
+        config_id: req.config_id.clone(),
+        email: req.email.clone(),
+        algorithm_type: ALGORITHM_X25519.into(),
+        uak_secret: uak_secret.to_bytes(),
+        peer_public: [0u8; 32],
+        combinedprs: Vec::new(),
+        iv0: [0u8; 12],
+        enrolled_at_ms: chrono_now_ms(),
+        expires_at_ms: 0,
+    };
+
+    state
+        .key_store
+        .save_device_record(&req.config_id, &req.email, &record)
+        .map_err(|e| AgentError::Internal(format!("uak persist failed: {e}")))?;
+
+    if let Some(handle) = state.app_handle.get() {
+        if let Err(e) = handle.emit("device-enrolled", ()) {
+            tracing::warn!(error = %e, "Failed to emit device-enrolled event");
+        }
+    }
+
+    Ok(Json(CreateResponse {
+        public_jwk: x25519_public_to_jwk(&public_bytes),
+    }))
+}
+
+fn chrono_now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub async fn lookup_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LookupRequest>,
+) -> Result<Json<LookupResponse>, AgentError> {
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    match state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+    {
+        Ok(record) => {
+            let public_x25519 = X25519Public::from(&X25519Secret::from(record.uak_secret));
+            let jwk = x25519_public_to_jwk(&public_x25519.to_bytes());
+            Ok(Json(LookupResponse::Found {
+                exists: true,
+                public_jwk: jwk,
+            }))
+        }
+        Err(_) => Ok(Json(LookupResponse::NotFound { exists: false })),
+    }
+}
+
+pub async fn derive_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DeriveRequest>,
+) -> Result<Json<DeriveResponse>, AgentError> {
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    let salt0 = URL_SAFE_NO_PAD
+        .decode(&req.salt0)
+        .map_err(|e| AgentError::BadRequest(format!("salt0 base64url decode: {e}")))?;
+    let salt1 = URL_SAFE_NO_PAD
+        .decode(&req.salt1)
+        .map_err(|e| AgentError::BadRequest(format!("salt1 base64url decode: {e}")))?;
+
+    let peer_public = x25519_public_from_jwk(&req.peer_public_jwk)
+        .map_err(|e| AgentError::BadRequest(format!("peer_public_jwk: {e}")))?;
+
+    // TpmKeyStore::load_device_record fires Hello cryptographically. For
+    // DPAPI fallback (non-TPM machines) run an explicit presence gate.
+    if !state.key_store.is_hello_gated() {
+        let reason = format!("Sign in to Hawcx as {}", req.email);
+        biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
+            .await
+            .map_err(map_hello)?;
+    }
+
+    let record = state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+        .map_err(|e| AgentError::Internal(format!("uak load failed: {e}")))?;
+
+    let (sk0, sk2, ss_bits) = derive_sk0_sk2(&record.uak_secret, &peer_public, &salt0, &salt1)
+        .map_err(|e| AgentError::Internal(format!("derive failed: {e}")))?;
+
+    Ok(Json(DeriveResponse {
+        sk0: URL_SAFE_NO_PAD.encode(sk0),
+        sk2: URL_SAFE_NO_PAD.encode(sk2),
+        ss_bits: URL_SAFE_NO_PAD.encode(ss_bits),
+    }))
+}
+
+fn map_hello(e: BiometricError) -> AgentError {
+    match e {
+        BiometricError::Canceled => AgentError::HelloDeclined,
+        other => AgentError::HelloUnavailable(other.to_string()),
+    }
+}
+
+pub async fn delete_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DeleteRequest>,
+) -> Result<Json<DeleteResponse>, AgentError> {
+    if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
+        return Err(AgentError::BadRequest(
+            "email and config_id required".into(),
+        ));
+    }
+
+    // Pre-check existence so the response carries a useful reason on miss.
+    let exists = state
+        .key_store
+        .load_device_record(&req.config_id, &req.email)
+        .is_ok();
+    if !exists {
+        return Ok(Json(DeleteResponse {
+            deleted: false,
+            reason: Some("not_found".into()),
+        }));
+    }
+
+    state
+        .key_store
+        .delete_device_record(&req.config_id, &req.email)
+        .map_err(|e| AgentError::Internal(format!("uak delete failed: {e}")))?;
+
+    if let Some(handle) = state.app_handle.get() {
+        if let Err(e) = handle.emit("device-enrolled", ()) {
+            tracing::warn!(
+                error = %e,
+                "Failed to emit device-enrolled event after delete"
+            );
+        }
+    }
+
+    Ok(Json(DeleteResponse {
+        deleted: true,
+        reason: None,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::idp_client::testing::MockIdpClient;
+    use crate::storage::DpapiKeyStore;
+    use std::sync::Arc;
+
+    fn test_state() -> (AppState, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let key_store: Arc<dyn crate::storage::KeyStore> =
+            Arc::new(DpapiKeyStore::at_dir(tmp.path().to_path_buf()).expect("store"));
+        let mock = Arc::new(MockIdpClient::ok("auth-code", "device-1"));
+        let cfg = Arc::new(Config {
+            base_url: url::Url::parse("https://test.example/").unwrap(),
+            config_id: "test-config-id".into(),
+            agent_port: 4443,
+        });
+        (
+            AppState {
+                config: cfg,
+                idp: mock,
+                key_store,
+                app_handle: Arc::new(std::sync::OnceLock::new()),
+            },
+            tmp,
+        )
+    }
+
+    #[tokio::test]
+    async fn delete_removes_record() {
+        let (state, _tmp) = test_state();
+        let _ = create_handler(
+            State(state.clone()),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        let resp = delete_handler(
+            State(state.clone()),
+            Json(DeleteRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .expect("delete");
+        assert!(resp.0.deleted);
+        let lookup = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .unwrap();
+        match lookup.0 {
+            LookupResponse::NotFound { .. } => {}
+            LookupResponse::Found { .. } => panic!("record should be gone"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_unknown_email_reports_not_found() {
+        let (state, _tmp) = test_state();
+        let resp = delete_handler(
+            State(state),
+            Json(DeleteRequest {
+                config_id: "tenant-A".into(),
+                email: "ghost@example.com".into(),
+            }),
+        )
+        .await
+        .expect("delete");
+        assert!(!resp.0.deleted);
+        assert_eq!(resp.0.reason.as_deref(), Some("not_found"));
+    }
+
+    #[tokio::test]
+    async fn derive_matches_webcrypto_reference() {
+        // Loads tests/fixtures/uak_derive_reference.json and asserts the
+        // agent's derive_handler produces byte-identical sk0/sk2/ss_bits.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/uak_derive_reference.json"
+        ))
+        .expect("fixture parse");
+
+        let uak_private = hex::decode(fixture["uak_private_hex"].as_str().unwrap()).unwrap();
+        let peer_public = hex::decode(fixture["peer_public_hex"].as_str().unwrap()).unwrap();
+        let salt0 = hex::decode(fixture["salt0_hex"].as_str().unwrap()).unwrap();
+        let salt1 = hex::decode(fixture["salt1_hex"].as_str().unwrap()).unwrap();
+        let expected_sk0 = hex::decode(fixture["sk0_hex"].as_str().unwrap()).unwrap();
+        let expected_sk2 = hex::decode(fixture["sk2_hex"].as_str().unwrap()).unwrap();
+        let expected_ss = hex::decode(fixture["ss_bits_hex"].as_str().unwrap()).unwrap();
+
+        let (state, _tmp) = test_state();
+        let mut uak_arr = [0u8; 32];
+        uak_arr.copy_from_slice(&uak_private);
+        let record = crate::zka::DeviceRecord {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: crate::zka::ALGORITHM_X25519.into(),
+            uak_secret: uak_arr,
+            peer_public: [0u8; 32],
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            enrolled_at_ms: 0,
+            expires_at_ms: 0,
+        };
+        state
+            .key_store
+            .save_device_record("tenant-A", "alice@example.com", &record)
+            .unwrap();
+
+        let mut peer_arr = [0u8; 32];
+        peer_arr.copy_from_slice(&peer_public);
+        let req = DeriveRequest {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            peer_public_jwk: crate::zka::x25519_public_to_jwk(&peer_arr),
+            salt0: URL_SAFE_NO_PAD.encode(&salt0),
+            salt1: URL_SAFE_NO_PAD.encode(&salt1),
+        };
+
+        let resp = derive_handler(State(state), Json(req))
+            .await
+            .expect("derive succeeds");
+
+        let sk0 = URL_SAFE_NO_PAD.decode(&resp.0.sk0).unwrap();
+        let sk2 = URL_SAFE_NO_PAD.decode(&resp.0.sk2).unwrap();
+        let ss = URL_SAFE_NO_PAD.decode(&resp.0.ss_bits).unwrap();
+
+        assert_eq!(sk0, expected_sk0, "sk0 byte-equality with WebCrypto");
+        assert_eq!(sk2, expected_sk2, "sk2 byte-equality with WebCrypto");
+        assert_eq!(ss, expected_ss, "ss_bits byte-equality with WebCrypto");
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_exists_after_create() {
+        let (state, _tmp) = test_state();
+        let _ = create_handler(
+            State(state.clone()),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .expect("create");
+
+        let resp = lookup_handler(
+            State(state.clone()),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+            }),
+        )
+        .await
+        .expect("lookup");
+        match resp.0 {
+            LookupResponse::Found { exists, public_jwk } => {
+                assert!(exists);
+                let raw = crate::zka::x25519_public_from_jwk(&public_jwk).unwrap();
+                assert_eq!(raw.len(), 32);
+            }
+            LookupResponse::NotFound { .. } => panic!("expected Found"),
+        }
+    }
+
+    #[tokio::test]
+    async fn lookup_returns_not_found_for_unknown_email() {
+        let (state, _tmp) = test_state();
+        let resp = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-A".into(),
+                email: "ghost@example.com".into(),
+            }),
+        )
+        .await
+        .expect("lookup");
+        match resp.0 {
+            LookupResponse::NotFound { exists } => assert!(!exists),
+            LookupResponse::Found { .. } => panic!("expected NotFound"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_persists_and_returns_jwk() {
+        let (state, _tmp) = test_state();
+        let req = CreateRequest {
+            config_id: "tenant-A".into(),
+            email: "alice@example.com".into(),
+            domain: "example.com".into(),
+        };
+        let resp = create_handler(State(state.clone()), Json(req))
+            .await
+            .expect("create succeeds");
+        // JWK must round-trip back to 32 raw bytes.
+        let raw = crate::zka::x25519_public_from_jwk(&resp.0.public_jwk).expect("decode");
+        assert_eq!(raw.len(), 32);
+        // A subsequent load_device_record must succeed.
+        let _record = state
+            .key_store
+            .load_device_record("tenant-A", "alice@example.com")
+            .expect("record persisted");
+    }
+}

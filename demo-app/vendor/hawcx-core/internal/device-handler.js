@@ -52,7 +52,10 @@ export async function handleDeviceChallenge(challenge, config) {
             };
         }
     }
-    const cryptoStorage = new CryptoStorage();
+    // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
+    // when provided by the caller. Falls back to a local IndexedDB-backed
+    // CryptoStorage otherwise.
+    const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
     try {
         // Initialize storage
         await cryptoStorage.init();
@@ -277,7 +280,10 @@ export async function handleSetupDevice(setup, config) {
             };
         }
     }
-    const cryptoStorage = new CryptoStorage();
+    // Phase A.3 — honor an injected cryptoStorage (RemoteCryptoStorage)
+    // when provided by the caller. Falls back to a local IndexedDB-backed
+    // CryptoStorage otherwise.
+    const cryptoStorage = (config && config.cryptoStorage) || new CryptoStorage();
     const normalizedUser = normalizeUserIdentifier(config.userIdentifier);
     try {
         // Check if crypto is supported
@@ -340,26 +346,31 @@ export async function handleSetupDevice(setup, config) {
             };
         }
         // Generate ZKP materials (keyset, hindex, wrapped keys)
-        const materials = await generateZkpMaterials(normalizedUser, setup.domain);
-        // Store the UAK keypair for future derivations
+        const materials = await generateZkpMaterials(normalizedUser, setup.domain, cryptoStorage);
         const uakKey = buildUakKey(config.configId, normalizedUser);
-        await cryptoStorage.saveUakKeyPair(uakKey, materials.uakKeyPair);
-        // Verify UAK keypair was actually persisted (critical for device trust)
-        const verifyUak = await cryptoStorage.getUakKeyPair(uakKey);
-        if (!verifyUak || !verifyUak.privateKey) {
-            console.warn("[handleSetupDevice] UAK keypair failed to persist in IndexedDB. " +
-                "Device trust will not work across sessions. " +
-                "This can happen in private browsing mode or when CryptoKey storage is not supported.");
-            return {
-                success: false,
-                error: {
-                    type: "error",
-                    code: "storage_error",
-                    action: "abort",
-                    message: "Failed to persist device credentials. This may be due to private browsing mode or browser restrictions.",
-                    retryable: false,
-                },
-            };
+        // Phase A.3: when CryptoStorage is remote, the agent persists the UAK
+        // during the prior createAndPersistUak step inside generateZkpMaterials.
+        // Skip the SDK-side save to avoid the throw + atomicity cleanup that
+        // would tear down the agent's record. Verification is handled remotely
+        // — the agent's uak_lookup will report exists=true post-create.
+        if (!cryptoStorage.isRemote) {
+            await cryptoStorage.saveUakKeyPair(uakKey, materials.uakKeyPair);
+            const verifyUak = await cryptoStorage.getUakKeyPair(uakKey);
+            if (!verifyUak || !verifyUak.privateKey) {
+                console.warn("[handleSetupDevice] UAK keypair failed to persist in IndexedDB. " +
+                    "Device trust will not work across sessions. " +
+                    "This can happen in private browsing mode or when CryptoKey storage is not supported.");
+                return {
+                    success: false,
+                    error: {
+                        type: "error",
+                        code: "storage_error",
+                        action: "abort",
+                        message: "Failed to persist device credentials. This may be due to private browsing mode or browser restrictions.",
+                        retryable: false,
+                    },
+                };
+            }
         }
         // Store the device record for potential login flow (sk2 needed for decryption)
         const recordKey = buildRecordKey(config.configId, normalizedUser);
@@ -385,14 +396,18 @@ export async function handleSetupDevice(setup, config) {
             await cryptoStorage.saveDeviceRecord(record);
         }
         catch (saveError) {
-            // Clean up UAK to avoid partial state - atomicity
-            try {
-                await cryptoStorage.deleteUakKeyPair(uakKey);
+            // Clean up UAK to avoid partial state - atomicity. Phase A.3:
+            // when remote, the agent's UAK is canonical and survives partial
+            // failures here — uak_create is idempotent on retry.
+            if (!cryptoStorage.isRemote) {
+                try {
+                    await cryptoStorage.deleteUakKeyPair(uakKey);
+                }
+                catch (cleanupError) {
+                    console.error("[handleSetupDevice] Failed to clean up UAK after device record save error:", cleanupError);
+                }
             }
-            catch (cleanupError) {
-                console.error("[handleSetupDevice] Failed to clean up UAK after device record save error:", cleanupError);
-            }
-            console.error("[handleSetupDevice] Device record save failed, UAK cleaned up:", saveError);
+            console.error("[handleSetupDevice] Device record save failed:", saveError);
             return {
                 success: false,
                 error: {
@@ -407,14 +422,18 @@ export async function handleSetupDevice(setup, config) {
         // Verify device record was actually persisted (handles silent failures)
         const verifyRecord = await cryptoStorage.getDeviceRecord(recordKey);
         if (!verifyRecord) {
-            // Clean up UAK to avoid partial state - atomicity
-            try {
-                await cryptoStorage.deleteUakKeyPair(uakKey);
+            // Clean up UAK to avoid partial state - atomicity. Phase A.3:
+            // when remote, the agent's UAK is canonical and survives partial
+            // failures here — uak_create is idempotent on retry.
+            if (!cryptoStorage.isRemote) {
+                try {
+                    await cryptoStorage.deleteUakKeyPair(uakKey);
+                }
+                catch (cleanupError) {
+                    console.error("[handleSetupDevice] Failed to clean up UAK after device record verification failure:", cleanupError);
+                }
             }
-            catch (cleanupError) {
-                console.error("[handleSetupDevice] Failed to clean up UAK after device record verification failure:", cleanupError);
-            }
-            console.warn("[handleSetupDevice] Device record failed to persist in IndexedDB. UAK cleaned up.");
+            console.warn("[handleSetupDevice] Device record failed to persist in IndexedDB.");
             return {
                 success: false,
                 error: {

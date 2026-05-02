@@ -51,7 +51,12 @@ class HawcxAuthImpl {
     constructor(config) {
         this.configId = config.configId;
         this.logger = config.logger ?? noopLogger;
-        this.cryptoStorage = new CryptoStorage();
+        // Phase A.3 — accept an injected cryptoStorage so the demo can wire
+        // RemoteCryptoStorage / AgentCryptoStorage. Falls back to the
+        // original IndexedDB-backed CryptoStorage when not provided.
+        this.cryptoStorage = config && config.cryptoStorage
+            ? config.cryptoStorage
+            : new CryptoStorage();
         this.http = new HttpClient({
             apiBase: config.apiBase ?? DEFAULT_API_BASE,
             configId: config.configId,
@@ -372,6 +377,7 @@ class HawcxAuthImpl {
         const result = await handleDeviceChallenge(challenge, {
             configId: this.configId,
             userIdentifier: this.currentIdentifier,
+            cryptoStorage: this.cryptoStorage,
         });
         if (result.success) {
             return this.send(result.action);
@@ -418,6 +424,7 @@ class HawcxAuthImpl {
         const result = await handleSetupDevice(setup, {
             configId: this.configId,
             userIdentifier: this.currentIdentifier,
+            cryptoStorage: this.cryptoStorage,
         });
         if (result.success) {
             return this.send(result.action);
