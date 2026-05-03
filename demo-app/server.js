@@ -1273,6 +1273,7 @@ The agent advertises GET https://127.0.0.1:4443/v1/health. If that returns
         <div class="telemetry" aria-label="Agent telemetry">
           <div class="row ok"><span>Agent</span><span id="t-agent">PROBING</span></div>
           <div class="row"><span>Tenant</span><span id="t-tenant">—</span></div>
+          <div class="row"><span>TPM</span><span id="t-tpm">—</span></div>
           <div class="row"><span>Biometric</span><span id="t-bio">WINDOWS HELLO</span></div>
           <div class="row"><span>State</span><span id="t-state">IDLE</span></div>
         </div>
