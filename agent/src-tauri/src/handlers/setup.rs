@@ -188,11 +188,13 @@ fn map_hello(e: BiometricError) -> AgentError {
 ///   (HTTP 401), matching the existing biometric-gate behavior in
 ///   `map_hello`.
 ///
-/// Anything else falls through to 500. The SDK fork does NOT have an
-/// automatic 502→A.3 hybrid fallback today; on a TPM-less Windows box the
-/// operator must keep `HAWCX_TPM_RESIDENT_UAK` unset (the default) so the
-/// A.3.1 path is taken. The startup check in `main.rs` warns when the
-/// flag is set without TPM availability.
+/// Anything else falls through to 500. On a TPM-less Windows box, every
+/// new enrollment attempt returns 502 TPM_REQUIRED — there is no A.3.1
+/// enrollment fallback (it was retired in PR #10). The SDK fork does
+/// NOT have automatic recovery from 502 today; the user sees a clean
+/// error and the operator's options are (a) move to a TPM 2.0 box or
+/// (b) ship a future revision that re-introduces a software-KSP fallback.
+/// `main.rs` logs a `WARN` at startup when the TPM is unavailable.
 fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
     match &e {
         crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
