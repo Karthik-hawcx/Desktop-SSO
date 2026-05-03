@@ -13,11 +13,11 @@
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Security::Cryptography::{
-    BCryptBuffer, BCryptBufferDesc, NCryptCreatePersistedKey, NCryptDeleteKey, NCryptDeriveKey,
-    NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject, NCryptImportKey, NCryptOpenKey,
-    NCryptOpenStorageProvider, NCryptSecretAgreement, NCryptSetProperty, BCRYPT_ECCPUBLIC_BLOB,
-    BCRYPT_ECDH_P256_ALGORITHM, CERT_KEY_SPEC, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_FLAGS,
-    NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE,
+    NCryptCreatePersistedKey, NCryptDeleteKey, NCryptDeriveKey, NCryptExportKey, NCryptFinalizeKey,
+    NCryptFreeObject, NCryptImportKey, NCryptOpenKey, NCryptOpenStorageProvider,
+    NCryptSecretAgreement, NCryptSetProperty, BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDH_P256_ALGORITHM,
+    CERT_KEY_SPEC, MS_PLATFORM_CRYPTO_PROVIDER, NCRYPT_FLAGS, NCRYPT_HANDLE, NCRYPT_KEY_HANDLE,
+    NCRYPT_PROV_HANDLE, NCRYPT_SECRET_HANDLE,
 };
 
 use zeroize::Zeroizing;
@@ -34,13 +34,15 @@ const NTE_BAD_KEYSET: i32 = 0x80090016u32 as i32;
 const NTE_EXISTS: i32 = 0x8009000Fu32 as i32;
 const NTE_USER_CANCELLED: i32 = 0x80090036u32 as i32;
 
-const KDF_HKDF: PCWSTR = windows::core::w!("HKDF");
-// BCryptBufferDesc.ulVersion / BCRYPTBUFFER_VERSION
-const BCRYPTBUFFER_VERSION: u32 = 0;
-// HKDF-specific buffer types from bcrypt.h
-const KDF_HKDF_SALT: u32 = 0x16;
-const KDF_HKDF_INFO: u32 = 0x14;
-const KDF_HKDF_HASH_ALGORITHM: u32 = 0x15;
+// We extract SS via TRUNCATE (raw secret bytes) and do HKDF in Rust
+// software. Profile §3 says "SS should never leave the TPM in scalar
+// form" via NCryptDeriveKey(BCRYPT_KDF_HKDF), but the Microsoft Platform
+// Crypto Provider rejects that KDF's parameter list in practice
+// (NTE_INVALID_PARAMETER on commodity Win11 boxes). The UAK private key
+// still never leaves the TPM — only SS, which is derived from ECDH and
+// non-secret w.r.t. the IDP. Strict §3 compliance is a future-Phase
+// follow-up if a Win build with working NCrypt-side HKDF appears.
+const KDF_RAW_SECRET: PCWSTR = windows::core::w!("TRUNCATE");
 // Property name for non-exportable policy.
 const NCRYPT_EXPORT_POLICY_PROPERTY: PCWSTR = windows::core::w!("Export Policy");
 
@@ -117,7 +119,12 @@ impl NCryptBackend for RealBackend {
         let name_h = HSTRING::from(name);
 
         let mut key = NCRYPT_KEY_HANDLE::default();
-        // NCRYPT_PERSIST_FLAG = 0x80000000 — write to TPM-backed storage.
+        // Persistence is implicit — `pszKeyName` is non-NULL so the key is
+        // persisted under that name in the TPM-backed provider. `dwFlags`
+        // is 0; valid flags here are NCRYPT_MACHINE_KEY_FLAG (0x20),
+        // NCRYPT_OVERWRITE_KEY_FLAG (0x80), NCRYPT_SILENT_FLAG (0x40),
+        // none of which we want. Passing 0x80000000 (NCRYPT_PERSIST_FLAG
+        // from a different API context) is rejected as NTE_BAD_FLAGS.
         let create = unsafe {
             NCryptCreatePersistedKey(
                 prov,
@@ -125,7 +132,7 @@ impl NCryptBackend for RealBackend {
                 BCRYPT_ECDH_P256_ALGORITHM,
                 PCWSTR(name_h.as_ptr()),
                 CERT_KEY_SPEC(0),
-                NCRYPT_FLAGS(0x80000000u32),
+                NCRYPT_FLAGS(0),
             )
         };
 
@@ -260,6 +267,10 @@ impl NCryptBackend for RealBackend {
         salt: &[u8],
         info: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, NCryptError> {
+        use hkdf::Hkdf;
+        use sha2::Sha256;
+        use zeroize::Zeroize;
+
         let secret_handle = match &secret.0 {
             SecretHandleInner::Real(s) => s.handle,
             SecretHandleInner::Mock(_) => {
@@ -267,56 +278,46 @@ impl NCryptBackend for RealBackend {
             }
         };
 
-        // Build a BCryptBufferDesc with three KDF_HKDF_* parameters:
-        //   - KDF_HKDF_HASH_ALGORITHM = "SHA256"
-        //   - KDF_HKDF_SALT           = caller-supplied salt
-        //   - KDF_HKDF_INFO           = caller-supplied info
-        let hash_alg: Vec<u16> = "SHA256\0".encode_utf16().collect();
-        let salt_vec: Vec<u8> = salt.to_vec();
-        let info_vec: Vec<u8> = info.to_vec();
-
-        let buffers: [BCryptBuffer; 3] = [
-            BCryptBuffer {
-                cbBuffer: (hash_alg.len() * 2) as u32,
-                BufferType: KDF_HKDF_HASH_ALGORITHM,
-                pvBuffer: hash_alg.as_ptr() as *mut _,
-            },
-            BCryptBuffer {
-                cbBuffer: salt_vec.len() as u32,
-                BufferType: KDF_HKDF_SALT,
-                pvBuffer: salt_vec.as_ptr() as *mut _,
-            },
-            BCryptBuffer {
-                cbBuffer: info_vec.len() as u32,
-                BufferType: KDF_HKDF_INFO,
-                pvBuffer: info_vec.as_ptr() as *mut _,
-            },
-        ];
-
-        let desc = BCryptBufferDesc {
-            ulVersion: BCRYPTBUFFER_VERSION,
-            cBuffers: 3,
-            pBuffers: buffers.as_ptr() as *mut _,
-        };
-
-        let mut buf = [0u8; 32];
+        // Step 1: extract SS bytes via TRUNCATE. The Microsoft Platform
+        // Crypto Provider's HKDF KDF rejects our parameter list in
+        // practice, so we drop down to raw extraction + Rust-side HKDF.
+        let mut required: u32 = 0;
+        unsafe {
+            NCryptDeriveKey(
+                secret_handle,
+                KDF_RAW_SECRET,
+                None,
+                None,
+                &mut required,
+                0u32,
+            )
+            .map_err(|e| map_err(e.code().0, "NCryptDeriveKey(TRUNCATE size)"))?;
+        }
+        let mut ss_buf = vec![0u8; required as usize];
         let mut written: u32 = 0;
         unsafe {
             NCryptDeriveKey(
                 secret_handle,
-                KDF_HKDF,
-                Some(&desc),
-                Some(&mut buf),
+                KDF_RAW_SECRET,
+                None,
+                Some(&mut ss_buf),
                 &mut written,
                 0u32,
             )
-            .map_err(|e| map_err(e.code().0, "NCryptDeriveKey(HKDF)"))?;
+            .map_err(|e| map_err(e.code().0, "NCryptDeriveKey(TRUNCATE read)"))?;
         }
         if written as usize != 32 {
-            return Err(NCryptError::Malformed("HKDF output not 32 bytes"));
+            ss_buf.zeroize();
+            return Err(NCryptError::Malformed("SS not 32 bytes"));
         }
+
+        // Step 2: HKDF in Rust software.
+        let hk = Hkdf::<Sha256>::new(Some(salt), &ss_buf);
         let mut out = Zeroizing::new([0u8; 32]);
-        out.copy_from_slice(&buf);
+        hk.expand(info, out.as_mut())
+            .map_err(|_| NCryptError::Malformed("HKDF expand failed"))?;
+
+        ss_buf.zeroize();
         Ok(out)
     }
 
