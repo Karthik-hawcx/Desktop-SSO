@@ -60,9 +60,17 @@ impl Config {
                 reason: e.to_string(),
             })?;
 
-        let tpm_resident_uak = matches!(
+        // Phase A.4 PR 2 — default ON. The A.4 path (TPM-resident UAK
+        // via NCrypt) is now the primary flow. Operators on TPM-less
+        // Windows boxes can opt out with `HAWCX_TPM_RESIDENT_UAK=0`
+        // (or `false` / `no`) to fall back to the A.3.1 in-memory
+        // X25519 path. Records already enrolled under A.3.1 keep
+        // working at challenge time regardless — dispatch in
+        // setup_handler/challenge_handler is on record shape
+        // (`tpm_key_handle_name`), not the toggle.
+        let tpm_resident_uak = !matches!(
             env::var("HAWCX_TPM_RESIDENT_UAK").ok().as_deref(),
-            Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("YES")
+            Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("NO")
         );
 
         Ok(Self {
