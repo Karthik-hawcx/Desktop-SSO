@@ -99,28 +99,26 @@ fn main() {
     // On a TPM 2.0 box, the real backend wraps the Microsoft Platform
     // Crypto Provider. On TPM-less Windows we leave the OnceLock unset;
     // `ncrypt::is_available()` returns false and handlers return
-    // `502 TPM_REQUIRED` when the operator set `HAWCX_TPM_RESIDENT_UAK`
-    // on a box that can't support it.
+    // `502 TPM_REQUIRED` for every new enrollment. (Prior revisions
+    // gated this on a `HAWCX_TPM_RESIDENT_UAK` env var; PR #10 retired
+    // the toggle since A.4 is now the only enrollment path.)
     //
-    // (An earlier revision installed a MockBackend fallback here. That
-    // silently succeeded at enrollment and broke at challenge time on
-    // the next agent restart — fixed by leaving the slot empty so the
-    // failure is loud and typed at the right boundary.)
+    // An even earlier revision installed a MockBackend fallback here.
+    // That silently succeeded at enrollment and broke at challenge time
+    // on the next agent restart — fixed by leaving the slot empty so
+    // the failure is loud and typed at the right boundary.
     match ncrypt::real::RealBackend::new() {
         Ok(b) => {
             info!("Phase A.4 NCrypt RealBackend installed (TPM-resident UAK available)");
             ncrypt::install_default(Arc::new(b));
         }
-        Err(e) if cfg.tpm_resident_uak => {
+        Err(e) => {
             tracing::warn!(
                 error = %e,
-                "HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — \
-                 /v1/setup_device_full will return 502 TPM_REQUIRED. \
-                 Unset HAWCX_TPM_RESIDENT_UAK to enroll via the A.3.1 path."
+                "TPM unavailable — /v1/setup_device_full will return 502 TPM_REQUIRED \
+                 for any new enrollment. Existing A.3.1 records continue to work at \
+                 challenge time via record-shape dispatch."
             );
-        }
-        Err(e) => {
-            info!(error = %e, "NCrypt RealBackend unavailable; A.3.1 path will be used.");
         }
     }
 

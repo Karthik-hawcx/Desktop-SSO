@@ -57,27 +57,22 @@ pub async fn setup_handler(
         return Err(AgentError::BadRequest("config_id is required".into()));
     }
 
-    // Operator wants A.4 but no TPM is available → return 502 TPM_REQUIRED
-    // immediately. The agent never persists a half-formed A.4 record.
-    if state.config.tpm_resident_uak && !crate::ncrypt::is_available() {
+    // Phase A.4 is the only enrollment path post-cleanup. Without a TPM,
+    // return 502 TPM_REQUIRED at the typed boundary so operators see a
+    // clear failure instead of a half-formed mock-backed record.
+    if !crate::ncrypt::is_available() {
         tracing::warn!(
             email = %req.email,
             config_id = %req.config_id,
-            "HAWCX_TPM_RESIDENT_UAK set but no TPM available — returning TpmRequired"
+            "TPM unavailable — returning TpmRequired"
         );
         return Err(AgentError::TpmRequired);
     }
 
-    let path_label = if state.config.tpm_resident_uak {
-        "A.4 (TPM-resident UAK via NCrypt P-256)"
-    } else {
-        "A.3.1 (in-memory X25519 UAK)"
-    };
     tracing::info!(
         email = %req.email,
         config_id = %req.config_id,
-        path = %path_label,
-        "Running setup_device"
+        "Running setup_device (A.4 NCrypt P-256)"
     );
 
     // Spec §4.4: enrollment must be presence-gated. TpmKeyStore fires Hello
@@ -92,19 +87,14 @@ pub async fn setup_handler(
             .map_err(map_hello)?;
     }
 
-    let outcome = if state.config.tpm_resident_uak {
-        crate::zka_a4::setup_device(
-            crate::ncrypt::default_backend(),
-            &req.config_id,
-            &req.email,
-            &req.domain,
-            &req.algorithm,
-        )
-        .map_err(map_zka_setup)?
-    } else {
-        crate::zka::setup_device(&req.config_id, &req.email, &req.domain, &req.algorithm)
-            .map_err(|e| AgentError::Internal(format!("zka setup_device failed: {e}")))?
-    };
+    let outcome = crate::zka_a4::setup_device(
+        crate::ncrypt::default_backend(),
+        &req.config_id,
+        &req.email,
+        &req.domain,
+        &req.algorithm,
+    )
+    .map_err(map_zka_setup)?;
 
     state
         .key_store
@@ -147,10 +137,10 @@ pub async fn challenge_handler(
         .load_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
 
-    // Dispatch on record shape. A.4 records carry tpm_key_handle_name;
-    // A.3.1 records have it empty. This makes the choice independent of
-    // the current toggle, so flipping HAWCX_TPM_RESIDENT_UAK back to off
-    // doesn't break already-enrolled A.4 accounts.
+    // Dispatch on record shape. A.4 records (the only kind newly created
+    // post-PR-3) carry `tpm_key_handle_name`. Pre-PR-3 A.3.1 records on
+    // disk have it empty and continue to verify via the legacy in-memory
+    // X25519 path until they age out / users re-enroll.
     let outcome = if !record.tpm_key_handle_name.is_empty() {
         // A.4 record. Guard: if NCrypt isn't available on this host (e.g.
         // record was migrated from another machine, or the TPM stack
@@ -198,11 +188,13 @@ fn map_hello(e: BiometricError) -> AgentError {
 ///   (HTTP 401), matching the existing biometric-gate behavior in
 ///   `map_hello`.
 ///
-/// Anything else falls through to 500. The SDK fork does NOT have an
-/// automatic 502→A.3 hybrid fallback today; on a TPM-less Windows box the
-/// operator must keep `HAWCX_TPM_RESIDENT_UAK` unset (the default) so the
-/// A.3.1 path is taken. The startup check in `main.rs` warns when the
-/// flag is set without TPM availability.
+/// Anything else falls through to 500. On a TPM-less Windows box, every
+/// new enrollment attempt returns 502 TPM_REQUIRED — there is no A.3.1
+/// enrollment fallback (it was retired in PR #10). The SDK fork does
+/// NOT have automatic recovery from 502 today; the user sees a clean
+/// error and the operator's options are (a) move to a TPM 2.0 box or
+/// (b) ship a future revision that re-introduces a software-KSP fallback.
+/// `main.rs` logs a `WARN` at startup when the TPM is unavailable.
 fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
     match &e {
         crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
@@ -232,7 +224,6 @@ mod tests {
             base_url: url::Url::parse("https://test.example/").unwrap(),
             config_id: "test-config-id".into(),
             agent_port: 4443,
-            tpm_resident_uak: false,
         });
         (
             AppState {

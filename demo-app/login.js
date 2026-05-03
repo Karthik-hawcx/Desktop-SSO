@@ -292,15 +292,18 @@ async function fetchAgentHealth() {
   }
 }
 
-/// Map /v1/health TPM fields onto a 4-state telemetry label.
-//   ACTIVE  — agent has a TPM AND HAWCX_TPM_RESIDENT_UAK is on (A.4 path live).
-//   STANDBY — agent has a TPM but the toggle is off (A.3.1 path).
-//   NO TPM  — TPM-less Windows, or RealBackend init failed.
-//   —       — agent unreachable, can't tell.
+/// Map /v1/health TPM fields onto a telemetry label.
+//   ACTIVE — agent has a TPM, A.4 path is the only enrollment route.
+//   NO TPM — TPM-less Windows, or RealBackend init failed; agent will
+//            return 502 TPM_REQUIRED on /v1/setup_device_full.
+//   —      — agent unreachable, can't tell.
+//
+// (Pre-PR-3 there was a STANDBY state for "TPM present but operator
+// disabled the A.4 path via HAWCX_TPM_RESIDENT_UAK=0". The toggle is
+// gone now so STANDBY is unreachable.)
 function tpmStateFromHealth(health) {
   if (!health) return '—';
-  if (health.tpm_resident_uak) return 'ACTIVE';
-  if (health.tpm_available) return 'STANDBY';
+  if (health.tpm_available) return 'ACTIVE';
   return 'NO TPM';
 }
 

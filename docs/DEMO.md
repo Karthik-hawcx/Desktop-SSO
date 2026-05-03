@@ -123,11 +123,13 @@ certutil -store -user "Microsoft Platform Crypto Provider"
 # Look for an entry named "hawcx-uak-<sha256-hex>"
 ```
 
-Phase A.4 enrollment requires Windows TPM 2.0. On TPM-less Windows boxes (rare on Win11 hardware), the agent returns `502 TPM_REQUIRED` from `/v1/setup_device_full` whenever the operator has set `HAWCX_TPM_RESIDENT_UAK`. **There is no automatic fallback to the A.3 hybrid path on a 502** — the SDK fork sees the error and the sign-in fails. The correct response on a TPM-less host is to **leave `HAWCX_TPM_RESIDENT_UAK` unset** (the default), so the agent routes through the A.3.1 in-memory path instead.
+Phase A.4 enrollment requires Windows TPM 2.0. On TPM-less Windows boxes (rare on Win11 hardware), the agent returns `502 TPM_REQUIRED` from `/v1/setup_device_full` for every new enrollment attempt. **There is no automatic fallback** — the SDK fork sees the error and the sign-in fails cleanly. PR #10 retired the previous `HAWCX_TPM_RESIDENT_UAK` opt-out env var; A.4 is now the only enrollment path.
 
-The agent also detects this at startup: if `HAWCX_TPM_RESIDENT_UAK` is set but `RealBackend::new()` fails to open the Microsoft Platform Crypto Provider, the agent logs a warning at `WARN` level (`HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — /v1/setup_device_full will return 502 TPM_REQUIRED`). `/v1/health` reports `tpm_resident_uak: false` in this state — the SDK can read it before sign-in to detect the misconfiguration.
+The agent detects TPM unavailability at startup. If `RealBackend::new()` fails to open the Microsoft Platform Crypto Provider, the agent logs at `WARN` level: `TPM unavailable — /v1/setup_device_full will return 502 TPM_REQUIRED for any new enrollment. Existing A.3.1 records continue to work at challenge time via record-shape dispatch.` `/v1/health` reports `tpm_available: false` in this state — the SDK can read it before sign-in to detect the situation.
 
-To leave the A.4 path off entirely (revert to A.3.1 behavior for new enrollments without rolling back the binary), unset the env var. Records already enrolled under A.4 keep working at challenge time regardless — the dispatch is on record shape, not the toggle.
+Records already enrolled under A.3.1 (pre-A.4 binaries) continue to verify at challenge time via the legacy in-memory X25519 path. Only new enrollments require TPM.
+
+If you're stuck on TPM-less hardware and need to test the demo end-to-end, the path forward is to add a software-KSP fallback (a future revision); rolling back to a pre-A.4 binary is the only current workaround.
 
 ## Troubleshooting
 

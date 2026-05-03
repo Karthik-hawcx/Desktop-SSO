@@ -14,21 +14,13 @@ pub struct HealthResponse {
     supported_methods: Vec<&'static str>,
     /// Phase A.4 — true when this host has a usable TPM 2.0 + Microsoft
     /// Platform Crypto Provider (i.e. `RealBackend::new()` succeeded at
-    /// startup). Reflects hardware capability, NOT whether the agent is
-    /// currently routing through it. The demo's telemetry chip uses this
-    /// to distinguish "TPM STANDBY" (capable but toggle off) from "NO TPM".
+    /// startup). A.4 is the only enrollment path, so this field also
+    /// indicates "is the A.4 path active". On TPM-less boxes the agent
+    /// returns 502 TPM_REQUIRED from /v1/setup_device_full.
     tpm_available: bool,
-
-    /// Phase A.4 — true when HAWCX_TPM_RESIDENT_UAK is on AND
-    /// `tpm_available` is true. On a TPM-less box the toggle alone isn't
-    /// enough; the agent will return 502 TPM_REQUIRED if anything tries
-    /// to use the A.4 path. We report the *effective* state, not the raw
-    /// config, so external observers (demo, ops dashboards) can detect
-    /// misconfiguration.
-    tpm_resident_uak: bool,
 }
 
-pub async fn handler(State(state): State<AppState>) -> Json<HealthResponse> {
+pub async fn handler(State(_): State<AppState>) -> Json<HealthResponse> {
     let tpm_available = crate::ncrypt::is_available();
     Json(HealthResponse {
         status: "ready",
@@ -46,6 +38,5 @@ pub async fn handler(State(state): State<AppState>) -> Json<HealthResponse> {
             "device_challenge_full",
         ],
         tpm_available,
-        tpm_resident_uak: state.config.tpm_resident_uak && tpm_available,
     })
 }
