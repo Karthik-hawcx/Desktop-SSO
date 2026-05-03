@@ -254,11 +254,18 @@ fn build_accounts_submenu(
             builder = builder.item(&empty);
         }
         Ok(accounts) => {
-            // Header explains what clicking a row does.
+            // Header explains what clicking a row does. Post-A.3 the agent
+            // is the canonical UAK store, so Forget DOES wipe the agent's
+            // wrapped DeviceRecord (.dev) AND the TPM-resident NCrypt key
+            // (A.4 records). What it does NOT touch is the IDP's
+            // server-side trusted-device row — sign-in elsewhere keeps
+            // working until the device is also revoked through the IDP
+            // admin console. See CLAUDE.md "Three independent enrollment
+            // stores" + "Phase A.3 — agent as canonical UAK store".
             let header = MenuItem::with_id(
                 app,
                 "accounts-header",
-                "Click an account to forget this device:",
+                "Click to remove from this picker (local only):",
                 false,
                 None::<&str>,
             )?;
@@ -381,8 +388,11 @@ fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash:
             }
             notify(
                 app,
-                "Hawcx Agent — Forgot device",
-                &format!("{} is no longer remembered on this device.", email),
+                "Hawcx Agent — Removed from picker",
+                &format!(
+                    "{} no longer appears in the picker on this device. Server-side trust still stands; sign-in elsewhere is unaffected.",
+                    email
+                ),
             );
             // Rebuild menu so the row disappears.
             rebuild_tray_menu(app, state);

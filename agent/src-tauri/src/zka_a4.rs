@@ -240,9 +240,16 @@ pub fn handle_device_challenge(
     // Profile §6, §8 SignChallenge.
 
     // Open the TPM UAK by stable name. Re-acquire SS via NCryptSecretAgreement.
+    // `NCryptError::NotFound` here means the persistent NCrypt key was deleted
+    // out from under us (TPM clear, Windows feature update, blob from another
+    // machine, etc.). Surface that as the typed `UakLost` so the handler can
+    // return 412 UAK_LOST and the SDK can fall through to re-enrollment.
     let uak = backend
         .open_uak(&record.tpm_key_handle_name)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(|e| match e {
+            crate::ncrypt::NCryptError::NotFound(_) => ZkaError::UakLost,
+            other => ZkaError::Tpm(other.to_string()),
+        })?;
     let secret = backend
         .secret_agreement(&uak, &record.peer_public)
         .map_err(|e| ZkaError::Tpm(e.to_string()))?;
@@ -476,5 +483,49 @@ mod tests {
             ZkaError::Invalid(msg) => assert!(msg.contains("peer_public")),
             other => panic!("expected Invalid, got {other:?}"),
         }
+    }
+
+    /// Simulates a TPM clear / `certutil -delkey` between enroll and
+    /// sign-in: the persistent NCrypt key is wiped while the agent's
+    /// `DeviceRecord` still references it. The challenge path must
+    /// surface `ZkaError::UakLost` (which the handler maps to
+    /// 412 UAK_LOST) instead of a generic `ZkaError::Tpm`. PR #11
+    /// (post-A.4 hardening) added this error class.
+    #[test]
+    fn handle_challenge_returns_uak_lost_when_persistent_key_wiped() {
+        let backend: Arc<dyn NCryptBackend> = Arc::new(crate::ncrypt::mock::MockBackend::new());
+
+        let setup = setup_device(
+            Arc::clone(&backend),
+            "tenant-A",
+            "alice@example.com",
+            "example.com",
+            ALGORITHM_ED25519,
+        )
+        .expect("setup");
+
+        // Wipe the persistent NCrypt key while the DeviceRecord still
+        // references it — same shape as a TPM clear after enrollment.
+        backend
+            .delete_uak(&setup.record.tpm_key_handle_name)
+            .expect("delete_uak idempotent");
+
+        // We don't actually need a valid combinedsalt here: the open_uak
+        // call happens before any combinedsalt parsing. Use the smallest
+        // shape that satisfies the length pre-check.
+        let challenge_b64 = STANDARD.encode(b"x");
+        let cs_b64 = STANDARD.encode([0u8; 92]);
+        let err = handle_device_challenge(
+            backend,
+            &setup.record,
+            &challenge_b64,
+            &cs_b64,
+            "example.com",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZkaError::UakLost),
+            "expected ZkaError::UakLost, got {err:?}"
+        );
     }
 }

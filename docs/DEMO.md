@@ -6,6 +6,7 @@ This guide walks through running the Hawcx Desktop Agent POC end-to-end on a cle
 
 - Windows 11 22H2 or later
 - Windows Hello configured (PIN, fingerprint, or face). If `UserConsentVerifier` reports `NotConfiguredForUser` the demo cannot proceed. Configure under **Settings → Accounts → Sign-in options**.
+- **One Hawcx identity = one Windows user account.** The agent's storage (DPAPI + TPM-resident UAK) is per-Windows-user, not per-biometric-template. If two humans share one Windows account and both enroll fingerprints, Windows Hello accepts either fingerprint as "this user" and the agent has no way to distinguish them — they map to the same Hawcx identity. For per-human isolation on a shared device, give each person their own Windows user account; the OS handles the rest. See [CLAUDE.md "Multi-user biometric isolation on a shared device"](../CLAUDE.md) for the threat-model rationale.
 - [Rust toolchain](https://rustup.rs) — `rustc 1.77+` with the `x86_64-pc-windows-msvc` target.
 - [Visual Studio 2022 Build Tools](https://visualstudio.microsoft.com/downloads/) with the **Desktop development with C++** workload (provides MSVC linker + Windows 11 SDK).
 - [Node.js 20+](https://nodejs.org/) and npm.

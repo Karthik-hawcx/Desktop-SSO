@@ -254,17 +254,37 @@ CA chain.
     └── sdk\
         ├── {sha256(email|cfg)}.dev     # Phase A DeviceRecord JSON,
         │                               # TPM-wrapped (or DPAPI fallback)
-        └── {sha256(email|cfg)}.meta    # PLAINTEXT picker metadata
-                                         # (config_id, email, algorithm,
-                                          #  enrolled_at, expires_at)
-                                         # No secret bytes.
+        └── {sha256(email|cfg)}.meta    # PLAINTEXT picker + replay-tuple
+                                         # cache (config_id, email,
+                                         #  algorithm, enrolled_at,
+                                         #  expires_at, keyset_b64,
+                                         #  hindex_b64, sk2_b64)
+                                         # No private-key bytes.
 ```
 
-The plaintext `.meta` sidecar exists so the picker UI can populate
-without firing Hello on every page load. It contains only identifiers
-already exposed elsewhere (the `email` is in the user's address book,
-the `config_id` is a public Hawcx project identifier). The `.dev` file
-holds all the secret material.
+The plaintext `.meta` sidecar serves two purposes:
+
+1. **Picker hydration without Hello.** Identifiers (`config_id`, `email`,
+   `algorithm`, `enrolled_at_ms`, `expires_at_ms`) drive the tray picker
+   on the first page load. None are secret — `email` lives in the user's
+   address book and `config_id` is a public Hawcx project identifier.
+
+2. **Replay-tuple cache (Phase A.3.1+).** `keyset_b64`, `hindex_b64`, and
+   `sk2_b64` are the IDP-replay tuple — the exact byte sequence the SDK
+   sends to the IDP on every login during the `device_challenge` flow.
+   They are protocol-public: the IDP receives them in plaintext over
+   TLS. Caching them locally lets the agent answer `uak_lookup` without
+   firing Hello (the wrap-key derivation is deferred to challenge time
+   when the Ed25519 secret is actually needed). See
+   [`storage.rs::DeviceRecordMeta`](../agent/src-tauri/src/storage.rs)
+   and the audit summary in §11.5 below.
+
+The `.dev` file holds all the **private** material: the wrapped
+Ed25519 signing seed (`combinedprs`), the per-record AES wrap-key inputs,
+and (for A.4 records) the deterministic NCrypt key name. Loss of the
+`.meta` cache without the `.dev` blob does not enable any attack — the
+attacker cannot sign challenges without `combinedprs`, which only
+unwraps via DPAPI (legacy) or TPM (A.4).
 
 Windows ACLs restrict the entire `%APPDATA%\Hawcx\agent\` tree to the
 current user. DPAPI further encrypts the contents under the user's
@@ -302,7 +322,12 @@ without **a user's biometric click**. The user is in the loop.
 
 **What they get:**
 - TLS cert PEM (public).
-- Plaintext meta sidecars (no secrets, just identifiers).
+- Plaintext `.meta` sidecars including the IDP-replay tuple
+  (`keyset_b64`, `hindex_b64`, `sk2_b64`). Per the protocol design,
+  these are sent to the IDP plaintext over TLS on every login — they
+  are not session-secret. With `sk2_b64` and `keyset_b64` together an
+  attacker can locally decrypt to reveal `Pus` (Ed25519 *public* key) +
+  `combinedsalt` + `d_server`. None of these alone enable signing.
 
 **What they don't get:**
 - DPAPI-wrapped blobs without the user's Windows password / domain
@@ -310,9 +335,17 @@ without **a user's biometric click**. The user is in the loop.
 - TPM-wrapped blobs at all — the AES wrap key is derived from a
   signature only the TPM can produce, and the TPM is fused to the
   motherboard.
+- The Ed25519 *signing* key. The seed is XOR-split into `d_client`
+  (held inside the wrapped `combinedprs` in the `.dev` file) and
+  `d_server` (returned by the IDP at challenge time inside
+  `combinedsalt`). Reconstruction requires both halves; `.meta` only
+  exposes one half (`d_server`).
 
-**Mitigation:** match — TPM binding makes disk-only attacks infeasible.
-DPAPI fallback machines retain Windows-user-password-level protection.
+**Mitigation:** match — TPM binding makes disk-only attacks infeasible
+on A.4 records. DPAPI fallback machines retain Windows-user-password-
+level protection. The `.meta` replay-tuple cache adds **no new attack
+surface** beyond what the protocol itself transmits in plaintext on
+every login. See §11.5 audit.
 
 ### 7.3 Attacker with physical access to unlocked machine
 
@@ -513,6 +546,84 @@ The byte-exact crypto + IDP integration work is real engineering, gated on wheth
 - Exact JWK shape the SDK serializes for `peerPublicKeyJWK` — needed for byte-exact `hindex` reproduction in Rust.
 - How `dfp` (device fingerprint) is generated browser-side, and whether the agent should mirror that or supply its own via a new IDP field.
 - Authorization model on the localhost endpoint — today CORS gates the *origin*; for sign operations we may want a per-call PKCE-style nonce so a malicious page on the allow-listed origin can't silently sign-bomb.
+
+---
+
+## 11.5 Audit — replay-tuple cache (`.meta` sidecar, A.3.1+)
+
+This section is referenced from §6 (storage layout) and §7.2 (offline
+disk attack). Audit cadence: re-review whenever a new field is added to
+the `DeviceRecordMeta` struct, or when the protocol changes what's
+considered protocol-public vs session-secret.
+
+### Cached fields and their classification
+
+| Field | Class | Why it is in the cache |
+|---|---|---|
+| `config_id` | public | Hawcx project identifier; needed for picker grouping. |
+| `email` | identifying | User-typed; used as the picker label. |
+| `algorithm` | public | Currently always `"Ed25519"`. Picker telemetry. |
+| `enrolled_at_ms` / `expires_at_ms` | metadata | UI-only; expiry check happens server-side. |
+| `keyset_b64` | protocol-public | AES-GCM(SK2, iv2, Pus ‖ combinedsalt ‖ d_server). Sent to IDP plaintext at every login. |
+| `hindex_b64` | protocol-public | SHA-256 transcript hash. Sent to IDP plaintext at every login. |
+| `sk2_b64` | protocol-public | HKDF-derived wrap key for `keyset`. Sent to IDP plaintext so IDP can decrypt `keyset`. |
+
+"Protocol-public" means the IDP receives the bytes in plaintext over
+TLS as part of the legitimate sign-in flow. Caching them locally does
+not exfiltrate anything the IDP isn't already routinely seeing.
+
+### Adversary analysis
+
+**Attacker with read-only access to `.meta` only (no `.dev`, no DPAPI/
+TPM unwrap capability):**
+- Can decrypt `keyset_b64` using `sk2_b64` to recover
+  `Pus ‖ combinedsalt ‖ d_server`.
+- `Pus` is the Ed25519 *public* verifying key — non-secret by definition.
+- `combinedsalt` is protocol-public (IDP returns it at challenge time).
+- `d_server` is one half of the XOR-split Ed25519 signing seed. Cannot
+  reconstruct the seed without `d_client`, which lives encrypted inside
+  `combinedprs` in the `.dev` blob.
+- **Net:** attacker cannot sign challenges. Cache exposure is bounded
+  by the protocol's own plaintext-on-the-wire surface.
+
+**Attacker with read-only access to both `.meta` and `.dev`:**
+- A.4 records: still need TPM-resident NCrypt UAK (machine-bound) to
+  derive the AES wrap key for `combinedprs`. Disk image alone fails.
+- A.3.1 records on DPAPI: need the user's Windows password / domain
+  master key to invoke DPAPI as that user. Equivalent threat to
+  stealing the user's Windows credentials directly.
+
+**Active attacker as same Windows user (CLAUDE.md §"Three independent
+enrollment stores"):** can call the agent's own `/v1/uak_lookup` and
+get the same tuple, so disk vs. API access is moot. The threat model
+already concedes this case (§7.1).
+
+### Invariants this audit relies on
+
+If any of these are violated, re-run the audit:
+
+1. The replay tuple is sent to the IDP plaintext on every login. (As
+   of Phase A.3.1: yes.)
+2. `combinedprs` (the wrapped Ed25519 signing seed) is **never** in
+   `.meta`. (Confirmed by `DeviceRecordMeta` struct definition.)
+3. `keyset` decrypts to a structure that contains only `Pus`,
+   `combinedsalt`, `d_server` — not `d_client` and not the unwrapped
+   signing seed. (Confirmed by `zka_a4::setup_device` recipe step 17.)
+4. The `.meta` sidecar carries an `expires_at_ms` field that is
+   populated at enrollment but **not currently checked by
+   `read_replay_tuple`** — both the `DpapiKeyStore` and `TpmKeyStore`
+   impls return the cached tuple regardless of expiry. This audit's
+   conclusions do not depend on TTL enforcement (because the cached
+   bytes are protocol-public anyway), but the field's presence without
+   enforcement is worth noting. Wiring `read_replay_tuple` to honor
+   `expires_at_ms` would tighten the attack window for stale-credential
+   replay against an IDP that hasn't yet revoked the device row; doing
+   so would not weaken any of the conclusions above.
+
+If a future cache change adds a session-secret (Hello-derived wrap
+key, signing key bytes, anything that decrypts to private material
+without an additional credential), the cache must move to the `.dev`
+side or be removed.
 
 ---
 

@@ -31,6 +31,13 @@ pub enum ZkaError {
     Invalid(String),
     #[error("TPM operation failed: {0}")]
     Tpm(String),
+    /// Persistent NCrypt UAK named in the `DeviceRecord` is gone (TPM
+    /// clear, Windows feature update, blob copied to a different machine,
+    /// or `certutil -delkey` from an admin shell). Caller should treat
+    /// this as "this record is unusable on this device" and surface a
+    /// re-enrollment path. See `AgentError::UakLost`.
+    #[error("TPM-resident UAK not found on this device")]
+    UakLost,
 }
 
 const HKDF_LEN: usize = 32; // 256-bit derived keys

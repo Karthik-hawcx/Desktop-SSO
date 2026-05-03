@@ -102,7 +102,23 @@ fn open_provider() -> Result<NCRYPT_PROV_HANDLE, NCryptError> {
 }
 
 fn map_err(hresult: i32, context: &'static str) -> NCryptError {
-    if hresult == NTE_USER_CANCELLED {
+    // Telemetry: every UNEXPECTED NCrypt failure logs HRESULT + the
+    // static context string identifying which op faulted. Production
+    // diagnosis of unfamiliar TPM / Windows-update error patterns
+    // starts here. No user identifiers leak — `context` is one of a
+    // finite set of static strings ("NCryptOpenKey", "NCryptDeriveKey",
+    // etc.).
+    //
+    // Two HRESULTs are *expected* and skip the WARN to keep
+    // signal-to-noise high:
+    // - NTE_USER_CANCELLED is normal flow (user clicked Cancel on
+    //   Hello); maps to AgentError::HelloDeclined (HTTP 401). Logged
+    //   at DEBUG so a flag-tuned operator can still see the rate.
+    // - NTE_BAD_KEYSET is the load-bearing signal for UAK_LOST recovery
+    //   (PR #11); the challenge_handler logs an INFO when it auto-cleans
+    //   the orphaned record, which is more actionable than a generic
+    //   NCrypt WARN.
+    let mapped = if hresult == NTE_USER_CANCELLED {
         NCryptError::UserDeclined
     } else if hresult == NTE_BAD_KEYSET {
         NCryptError::NotFound("key handle missing".to_string())
@@ -110,7 +126,23 @@ fn map_err(hresult: i32, context: &'static str) -> NCryptError {
         NCryptError::TpmRequired
     } else {
         NCryptError::Hresult { hresult, context }
+    };
+    if matches!(mapped, NCryptError::UserDeclined | NCryptError::NotFound(_)) {
+        tracing::debug!(
+            op = context,
+            hresult = format_args!("0x{hresult:08X}"),
+            variant = ?std::mem::discriminant(&mapped),
+            "NCrypt op returned expected error"
+        );
+    } else {
+        tracing::warn!(
+            op = context,
+            hresult = format_args!("0x{hresult:08X}"),
+            variant = ?std::mem::discriminant(&mapped),
+            "NCrypt op failed"
+        );
     }
+    mapped
 }
 
 impl NCryptBackend for RealBackend {

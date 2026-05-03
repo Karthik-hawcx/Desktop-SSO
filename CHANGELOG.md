@@ -1,0 +1,183 @@
+# Changelog
+
+All notable changes to the Hawcx Desktop Agent are recorded here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the project predates a tagged release so entries are grouped by phase and merge-PR instead of semver.
+
+> **Maintenance rule:** every push to `main` (or to a feature branch heading for `main`) MUST update this file. See [CLAUDE.md → Documentation discipline](CLAUDE.md). New work goes under `[Unreleased]`; on merge, rename it to a dated phase heading.
+
+---
+
+## [Unreleased]
+
+_Nothing pending. The most recent merged work is under [Phase A.4 hardening (2026-05-03)](#phase-a4-hardening--2026-05-03)._
+
+---
+
+## Phase A.4 hardening — 2026-05-03
+
+CI, telemetry, and drift-detection scaffolding around the now-default Phase A.4 enrollment path.
+
+### Added
+- `47b6c82` — CI: extend `agent-ci.yml` to run demo contract tests.
+- `a81ac03` — Demo contract tests for `/oauth2/token` wire shape (clock-skew tolerant exchange).
+- `e0f4aa5` — `scripts/check-hawcx-core-drift.*` — vendored `@hawcx/core` drift detector.
+- `0199975` — Structured telemetry on every NCrypt failure (NTSTATUS surfaced via `ncrypt_error` log tag).
+- `20efb5a` — UAK_LOST recovery path when the TPM-resident key disappears (post-image-restore, etc.).
+- `a7c5a2b` — Rust agent CI workflow: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`.
+
+### Changed
+- `e492f00` — Make Phase A.4 NCrypt path actually work on commodity Win11. Previous code path required keys the MS Platform CSP doesn't expose; rewrote against the documented surface.
+- `9087cfc` (PR #10) — Phase A.4 PR 3: drop the `HAWCX_TPM_RESIDENT_UAK` env toggle. A.4 is now the only enrollment path.
+- `542311b` (PR #9) — Flip `HAWCX_TPM_RESIDENT_UAK` default to `on` (Phase A.4 PR 2).
+- `2801a80` — Demo: single-Hello sign-in plus a TPM telemetry row in the UI.
+- `67978a0` — Demo: restore biometric telemetry, `tcFail`-on-cancel, and picker recovery on errors.
+- `3fbc667` — Tray label: clarify "Forget" is local-only picker removal (the IDP-side trust survives; see CLAUDE.md "Three independent enrollment stores").
+
+### Documentation
+- `1dc8e2a` — Security audit of the replay-tuple `.meta` sidecar (spec §11.5).
+- `6044129` — Demo: surface the single-Windows-user assumption to end users.
+- `0670a77` — Mark Phase A.3 / A.3.1 / A.4 plans complete.
+- `718ce79` — Record Phase A.4 §15 open-question resolutions in the spec.
+- `e68cd31` — Scrub stale `HAWCX_TPM_RESIDENT_UAK` references from docs (post-toggle-removal).
+- `9334a24` — Adopt documentation discipline; add initial `README.md` + `CHANGELOG.md`.
+
+### Code-review fixes (post-PR-#11 self-review)
+- `setup.rs::map_zka_setup` docstring: correct the arm count ("Three typed cases plus a stringly-typed fallback" → one truly typed, two stringly-typed via `msg.contains()`, plus a wildcard).
+- `setup.rs::challenge_handler`: emit `device-enrolled` after auto-cleanup on `UAK_LOST` so the tray's Accounts submenu refreshes (matches the contract used by `forget_account_by_hash` and `delete_handler`).
+- `ncrypt::real::map_err`: skip `tracing::warn!` for `NTE_USER_CANCELLED` and `NTE_BAD_KEYSET` (route them to `tracing::debug!` instead). Both are *expected* outcomes — user-cancel is normal flow, NTE_BAD_KEYSET is the load-bearing UAK_LOST signal handled at the challenge level.
+- `main.rs` tray comment: clarify Forget DOES wipe the agent's wrapped DeviceRecord and TPM key (post-A.3 the agent is the canonical UAK store); the prior comment claimed "the SDK's IndexedDB UAK are NOT touched" which under-described the destruction.
+- `SECURITY-ARCHITECTURE.md §11.5` invariant 4: state explicitly that `expires_at_ms` is populated but not currently checked by `read_replay_tuple`; the audit's conclusions don't depend on TTL enforcement, but the field's presence-without-enforcement deserves to be acknowledged.
+
+---
+
+## Phase A.4 — TPM-resident UAK via NCrypt P-256 — 2026-05-02
+
+Move the User Authentication Key off browser IndexedDB and into the TPM as a non-extractable P-256 NCrypt key (Microsoft Platform Crypto Provider). Hello-gates every signing operation. Aligns the agent with `Hawcx_v1_Windows_Agent_Profile.md`.
+
+### Added
+- `af76387` — Design spec: Phase A.4 — TPM-resident UAK via NCrypt P-256.
+- `ad84b9d` — Phase A.4 implementation plan (14 tasks).
+- `98f77ae` — Task 1: `p256` dep + `AgentError::TpmRequired` + `HAWCX_TPM_RESIDENT_UAK` flag.
+- `5d26148` — Tasks 2+3: `NCryptBackend` trait + `MockBackend` (in-memory P-256 for tests).
+- `27835d7` — Task 4: Win32 NCrypt FFI for TPM-resident P-256 UAK (`ncrypt/real.rs`).
+- `677ec4a` — Tasks 5+6: install `RealBackend` at startup; ZKA helpers for A.4.
+- `caf945c` — Tasks 7+8+9: recipe-faithful enrollment + challenge with TPM-resident UAK.
+- `20734aa` — Tasks 10+11: `ZkaError::Tpm` + `DeviceRecord` A.4 schema.
+- `f2dcc86` — Tasks 12+13: flag dispatch + delete TPM cleanup + health capability advertisement.
+- `f1fc4c6` — Task 14: Phase A.4 migration note in `DEMO.md`.
+
+### Changed
+- `ed3975f` — Align with `Hawcx_v1_Windows_Agent_Profile`: NCrypt `KDF_HKDF`, `SS_tag`, 2-of-2 XOR split.
+- `2b43d61` — TPM-less Windows now returns `502 TPM_REQUIRED` at the right boundary instead of crashing later.
+
+### Merged via
+- PR #7 (`da3e52e`) — `feat/phase-a4-tpm-resident-uak`.
+
+---
+
+## Phase A.3.1 — full byte-exact device challenge — 2026-05-02
+
+Get the Hawcx IDP to mark the agent's enrollment as a *trusted device* (skipping OTP on subsequent logins). Required reaching byte-for-byte agreement with `@hawcx/core`'s WebCrypto implementation: same JWK-encoded peer keys, same `combinedprs` shape, same lowercase-userid policy, same `dfp` derivation.
+
+### Added
+- `11e98ea` — Phase A.3.1 PR 1 (dark merge) implementation plan.
+- `c7a585a` — `compute_dfp` helper with `@1` version-suffixed `bui`.
+- `8ce8563` — Extend `DeviceRecord` with A.3.1 fields (additive).
+- `e7c4359` — Implement A.3.1 `setup_device` with `dfp` + Ed25519 wrap.
+- `55b4ce7` — Implement A.3.1 `handle_device_challenge`.
+- `a550970` — `read_replay_tuple` + extend `.meta` sidecar with A.3.1 fields.
+- `b984e0a` — Extend `lookup_handler` with the A.3.1 meta fast path (no Hello).
+- `fad95f8`, `77ddcbe`, `63760d5` — Scaffold and implement `setup_handler` and `challenge_handler` routes.
+- `8efa6eb` — `RemoteCryptoStorage` + `createCryptoStorage` factory in the SDK fork.
+- `050c26f`, `edb8924`, `6800829` — Add A.3.1 methods to `RemoteCryptoStorage`; early-return branches in `device-handler`; short-circuit in `client.loadDeviceCredentials`.
+- `0f61e4d` — Demo: `ENABLE_AGENT_FULL_BYTEEXACT` toggle (off by default, then flipped on).
+
+### Fixed
+- `a77f7fc` — Hello gate on `setup_handler` + canonicalize email (lowercase) in the SDK fork. (Previously the IDP rejected enrollment due to userid-case mismatch.)
+- `1ca8793` — Repair the dark-merge toggle + accept the IDP's wire-level algorithm name (PR #5).
+
+### Changed
+- `fbb2dc1` — Flip `ENABLE_AGENT_FULL_BYTEEXACT` default to `on` (Phase A.3.1 PR 2, merged via PR #6).
+
+### Cleanup
+- `46547bb` — `cargo fmt` + remove unused `AES_GCM_NONCE_LEN`.
+
+### Merged via
+- PR #4 (`8ddf259`) — `feat/phase-a3-1-full-byteexact`
+- PR #5 (`3797cd3`) — `fix/a3-1-toggle-and-wire-algorithm`
+- PR #6 (`2b44aab`) — `feat/phase-a3-1-enable-default`
+
+---
+
+## Phase A.3 — agent as canonical UAK store — 2026-05-01
+
+Patch `@hawcx/core` so `CryptoStorage` reads/writes round-trip through the agent over loopback HTTPS. Browser IndexedDB ceases to be the source of truth for the UAK.
+
+### Added
+- `50ce05f` — Design spec: Phase A.3 — agent as canonical UAK store.
+- `f8f0ba6` — Phase A.3 implementation plan (17 bite-sized tasks).
+- `cd01fde` — Extract `derive_sk0_sk2` helper for Phase A.3 reuse.
+- `ca196c8` — `zka.rs`: X25519 JWK encode/decode helpers.
+- `decf2fa` — Scaffold Phase A.3 handlers and routes (stubs return 500).
+- `61d111b` — `uak_create` handler.
+- `51e2888` — `uak_lookup` handler.
+- `df88ab4` — `uak_derive` handler with WebCrypto byte-equality fixture.
+- `75f4592` — `uak_delete` handler.
+- `8efa6eb` — SDK fork: `RemoteCryptoStorage` + `createCryptoStorage` factory.
+- `52c67ee` — Gate `saveUakKeyPair` and cleanup on `cryptoStorage.isRemote`.
+- `2694ca5` — Accept injected `cryptoStorage` in `createHawcxAuth` config.
+- `b3d1b0f` — Propagate `cryptoStorage` through to `generateZkpMaterials`.
+- `50032a9` — `sdk-wrapper`: `AgentCryptoStorage` class.
+- `50c2465` — Demo: wire `ENABLE_AGENT_CRYPTOSTORAGE` toggle (off by default, then flipped on).
+- `24c5908` — Test: `sdk-wrapper` falls back when the agent is unreachable.
+
+### Fixed
+- `08718e4` — Address PR #1 code-review findings.
+- `0d37c74` — Cover the remaining derive sites for remote storage.
+- `219b112` — `_emailFromKey` leaves bare emails alone (no double-canonicalization).
+
+### Changed
+- `285f8d5` (PR #2) — Demo: enable Phase A.3 by default; migration note in `DEMO.md`.
+
+### Cleanup (Phase A.3 cleanup, PR #3)
+- `0cfa700` — Drop legacy `sdk_setup_device` / `sdk_device_challenge` routes.
+- `6364015` — Retire Phase A.2 hooks; refresh stale guidance in demo + docs.
+
+### Cleanup (engineering)
+- `2ce8559` — Clippy fix: type alias for `derive_sk0_sk2` return.
+
+### Merged via
+- PR #1 (`4c09099`) — `feat/phase-a3-cryptostorage-proxy`
+- PR #2 (`8a654f5`) — `feat/phase-a3-enable-default`
+- PR #3 (`b0af21d`) — `feat/phase-a3-cleanup`
+
+---
+
+## POC scaffold — 2026-05-01
+
+Initial POC: Tauri 2 tray app, loopback HTTPS at `127.0.0.1:4443`, Windows Hello pre-gate, DPAPI-wrapped Ed25519 keys, `IdpClient` + `KeyStore` traits, demo app with PKCE exchange.
+
+### Added
+- `d0c6f1d` — Initial commit: Hawcx Windows Desktop Agent POC.
+  - Tauri 2 scaffold with tray-only UX (no main window).
+  - axum + axum-server + rustls localhost HTTPS server.
+  - rcgen self-signed cert (10-year POC validity).
+  - `biometric.rs`: `UserConsentVerifier` wrapper for Windows Hello.
+  - `crypto.rs`: Ed25519 keygen + signing + base64url helpers.
+  - `storage.rs`: `KeyStore` trait + DPAPI-backed `DpapiKeyStore`.
+  - `idp_client.rs`: `IdpClient` trait + `HawcxIdpClient` (`X-Config-Id` header) + `MockIdpClient`.
+  - Handlers: `/v1/health`, `/v1/presence_check`, `/v1/enroll`, `/v1/authenticate`.
+  - `sdk-wrapper`: `HawcxDesktopPresence` (presence gate detection + Hello prompt).
+  - `demo-app`: Express + `@hawcx/oauth-client@4.0.1` + `@hawcx/core@2.4.1` (vendored fork) with PKCE exchange.
+  - `exchangeCodeTolerant` in `demo-app/server.js`: bypasses strict JWT verification because `@hawcx/oauth-client@4.0.1`'s `verifyToken` calls `jose.jwtVerify` without `clockTolerance` and a few seconds of clock skew burns the auth code.
+  - `scripts/dev-env.ps1`: load MSVC env (LIB/INCLUDE) for cargo on Windows.
+  - Docs: `hawcx-desktop-agent-poc-spec.md`, `docs/README.md`, `docs/ARCHITECTURE.md`, `docs/DEMO.md`.
+
+---
+
+## Conventions
+
+- **Ticketing.** Phase plans live under `docs/superpowers/plans/`; design specs under `docs/superpowers/specs/`. PR titles reference the phase (`feat(zka): Phase A.3 ...`).
+- **PR numbers.** PRs #1–#10 are the merges that landed Phase A.3, A.3.1, and A.4. The repo started life on `master` and ships through `main` (see `git config init.defaultBranch`); branches are named `feat/phase-aX-...` or `fix/aX-...`.
+- **Commit prefixes.** `feat(scope):`, `fix(scope):`, `chore(scope):`, `docs(scope):`, `test(scope):`, `refactor(scope):`, `ci:`, `scripts:`. Scope is one of `agent`, `sdk-fork`, `sdk-wrapper`, `demo`, `zka`, `zka_a4`, `setup`, `uak`, `ncrypt`, `tray`, `handlers`, `storage`, `spec`, `plans`, `security`.
+- **Test discipline.** No commit lands without `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` clean. Demo + sdk-wrapper have their own `npm test`.
+- **Logging discipline.** Spec §4.10. Email, correlation_id, status codes, and error variant names are safe; key bytes, decrypted material, signature bytes, and full challenges are not.

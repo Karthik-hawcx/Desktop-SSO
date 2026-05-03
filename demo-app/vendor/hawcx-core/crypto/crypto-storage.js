@@ -465,9 +465,15 @@ export class RemoteCryptoStorage {
         });
         if (!resp.ok) {
             const detail = await resp.json().catch(() => ({}));
-            throw new Error(
+            // Attach machine-readable status + agent error code to the
+            // thrown Error so callers can branch on specific failures
+            // (e.g. UAK_LOST → trigger re-enrollment instead of aborting).
+            const err = new Error(
                 `Hawcx Agent ${path} failed: HTTP ${resp.status} ${detail.error ?? ""} ${detail.message ?? ""}`.trim()
             );
+            err.status = resp.status;
+            err.errorCode = detail.error ?? null;
+            throw err;
         }
         return resp.json();
     }

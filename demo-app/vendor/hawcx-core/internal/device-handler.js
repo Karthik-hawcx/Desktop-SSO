@@ -41,6 +41,26 @@ export async function handleDeviceChallenge(challenge, config) {
             const action = await cryptoStorage.executeChallenge(challenge, config);
             return { success: true, action };
         } catch (e) {
+            // 412 UAK_LOST: the agent's DeviceRecord refers to a TPM-resident
+            // UAK that no longer exists (TPM cleared, Windows feature update,
+            // record copied across machines). Surface this as the same
+            // "key_not_found" the SDK already produces when its IndexedDB
+            // record is missing — the IDP's response is to re-trigger
+            // setup_device under a fresh OTP, which gives the user a clean
+            // recovery path rather than a hard abort.
+            if (e && e.errorCode === "UAK_LOST") {
+                return {
+                    success: false,
+                    error: {
+                        type: "error",
+                        code: "key_not_found",
+                        action: "abort",
+                        message:
+                            "Hawcx Desktop Agent: TPM-resident UAK is gone (TPM cleared or record copied). Re-enrollment required.",
+                        retryable: false,
+                    },
+                };
+            }
             return {
                 success: false,
                 error: {

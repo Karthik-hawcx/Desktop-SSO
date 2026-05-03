@@ -141,6 +141,24 @@ pub async fn challenge_handler(
     // post-PR-3) carry `tpm_key_handle_name`. Pre-PR-3 A.3.1 records on
     // disk have it empty and continue to verify via the legacy in-memory
     // X25519 path until they age out / users re-enroll.
+    //
+    // The `path` field in this log line is the only signal we have for
+    // "what fraction of live records are still A.3.1". Once `legacy_a3_1`
+    // hits zero across a deployment, the legacy `zka::handle_device_challenge`
+    // path can be safely deleted. Don't delete this log line — it's the
+    // only thing that tells us when the cleanup is safe.
+    let path = if record.tpm_key_handle_name.is_empty() {
+        "legacy_a3_1"
+    } else {
+        "tpm_a4"
+    };
+    tracing::info!(
+        path,
+        config_id = %req.config_id,
+        email = %req.email,
+        "challenge_handler dispatch"
+    );
+
     let outcome = if !record.tpm_key_handle_name.is_empty() {
         // A.4 record. Guard: if NCrypt isn't available on this host (e.g.
         // record was migrated from another machine, or the TPM stack
@@ -154,14 +172,62 @@ pub async fn challenge_handler(
                 "combinedsalt required for A.4 records".into(),
             ));
         }
-        crate::zka_a4::handle_device_challenge(
+        match crate::zka_a4::handle_device_challenge(
             crate::ncrypt::default_backend(),
             &record,
             &req.challenge,
             &req.combinedsalt,
             &req.domain,
-        )
-        .map_err(map_zka_setup)?
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                let mapped = map_zka_setup(e);
+                // Agent-side auto-cleanup: if the persistent NCrypt UAK is
+                // gone, the on-disk DeviceRecord that referenced it is
+                // permanently dead (we cannot re-derive SS without that
+                // key, and creating a fresh key under the same name would
+                // produce a different SS). Best-effort delete the
+                // orphaned record so the next sign-in attempt naturally
+                // proceeds as a fresh device → IDP triggers OTP-driven
+                // re-enrollment. Failure to delete is non-fatal (we still
+                // surface UAK_LOST to the SDK; the orphan just lingers on
+                // disk until manual Forget).
+                if matches!(mapped, AgentError::UakLost) {
+                    if let Err(de) = state
+                        .key_store
+                        .delete_device_record(&req.config_id, &req.email)
+                    {
+                        tracing::warn!(
+                            error = %de,
+                            email = %req.email,
+                            config_id = %req.config_id,
+                            "auto-cleanup of orphaned UAK_LOST record failed"
+                        );
+                    } else {
+                        tracing::info!(
+                            email = %req.email,
+                            config_id = %req.config_id,
+                            "auto-cleaned orphaned DeviceRecord after UAK_LOST"
+                        );
+                        // Match the post-deletion contract used by
+                        // forget_account_by_hash + handlers::uak::delete_handler:
+                        // emit device-enrolled so main.rs's listener rebuilds
+                        // the tray's Accounts submenu. Without this, the
+                        // picker still shows the now-stale email row until
+                        // the next manual enroll/forget or agent restart.
+                        if let Some(handle) = state.app_handle.get() {
+                            if let Err(emit_err) = handle.emit("device-enrolled", ()) {
+                                tracing::warn!(
+                                    error = %emit_err,
+                                    "Failed to emit device-enrolled after UAK_LOST cleanup"
+                                );
+                            }
+                        }
+                    }
+                }
+                return Err(mapped);
+            }
+        }
     } else {
         crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
             .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?
@@ -182,21 +248,28 @@ fn map_hello(e: BiometricError) -> AgentError {
 
 /// Maps `ZkaError` from the A.4 path to the agent's HTTP error vocabulary.
 ///
-/// `ZkaError::Tpm` is `NCryptError::*` stringified. Two important cases:
-/// - `"TPM 2.0 required"` → `AgentError::TpmRequired` (HTTP 502).
-/// - `"user declined the Windows Hello prompt"` → `AgentError::HelloDeclined`
-///   (HTTP 401), matching the existing biometric-gate behavior in
-///   `map_hello`.
+/// One truly typed arm, two stringly-typed arms (still on
+/// `NCryptError::*` `Display` strings via `msg.contains()` — TODO:
+/// promote to typed once the NCrypt error surface stabilizes), and a
+/// wildcard fallback for everything else:
+/// - `ZkaError::UakLost` → `AgentError::UakLost` (HTTP 412 UAK_LOST).
+///   Typed. The persistent NCrypt UAK named in this record is gone —
+///   TPM clear, Windows feature update, or the `.dev` blob copied from
+///   another box. The SDK should fall through to OTP-driven re-enrollment.
+/// - `ZkaError::Tpm("…TPM 2.0 required…")` → `AgentError::TpmRequired`
+///   (HTTP 502 TPM_REQUIRED). Stringly-typed.
+/// - `ZkaError::Tpm("…user declined…")` → `AgentError::HelloDeclined`
+///   (HTTP 401). Stringly-typed; matches `map_hello`'s existing
+///   biometric-gate behavior.
+/// - `_` → `AgentError::Internal` (HTTP 500). Wildcard catch-all.
 ///
-/// Anything else falls through to 500. On a TPM-less Windows box, every
-/// new enrollment attempt returns 502 TPM_REQUIRED — there is no A.3.1
-/// enrollment fallback (it was retired in PR #10). The SDK fork does
-/// NOT have automatic recovery from 502 today; the user sees a clean
-/// error and the operator's options are (a) move to a TPM 2.0 box or
-/// (b) ship a future revision that re-introduces a software-KSP fallback.
-/// `main.rs` logs a `WARN` at startup when the TPM is unavailable.
+/// On a TPM-less Windows box, every new enrollment attempt returns 502
+/// TPM_REQUIRED — there is no A.3.1 enrollment fallback (it was retired
+/// in PR #10). `main.rs` logs a `WARN` at startup when the TPM is
+/// unavailable.
 fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
     match &e {
+        crate::zka::ZkaError::UakLost => AgentError::UakLost,
         crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
             AgentError::TpmRequired
         }

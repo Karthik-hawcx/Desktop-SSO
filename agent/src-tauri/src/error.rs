@@ -28,6 +28,15 @@ pub enum AgentError {
     #[error("TPM 2.0 required for this operation but unavailable on this device")]
     TpmRequired,
 
+    /// The agent has a `DeviceRecord` for this `(config_id, email)` but the
+    /// matching TPM-resident UAK is gone — typically caused by a TPM clear,
+    /// a Windows feature update that rotated platform credentials, or the
+    /// `.dev` blob being copied to a machine where the TPM key never existed.
+    /// The SDK / demo's correct response is to fall back to OTP-driven
+    /// `setup_device` and re-enroll under a fresh UAK.
+    #[error("TPM-resident UAK not found on this device — re-enrollment required")]
+    UakLost,
+
     #[error("internal agent error: {0}")]
     Internal(String),
 }
@@ -41,6 +50,7 @@ impl IntoResponse for AgentError {
             AgentError::BadRequest(_) => (StatusCode::BAD_REQUEST, "BAD_REQUEST"),
             AgentError::IdpRejected(_) => (StatusCode::BAD_GATEWAY, "IDP_REJECTED"),
             AgentError::TpmRequired => (StatusCode::BAD_GATEWAY, "TPM_REQUIRED"),
+            AgentError::UakLost => (StatusCode::PRECONDITION_FAILED, "UAK_LOST"),
             AgentError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         };
 

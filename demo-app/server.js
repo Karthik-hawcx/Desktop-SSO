@@ -8,6 +8,11 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HawcxOAuth } from '@hawcx/oauth-client';
+import {
+  buildTokenRequestBody,
+  decodeIdTokenClaims,
+  extractIdToken,
+} from './lib/token-exchange.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.DEMO_PORT ?? 3000);
@@ -1277,6 +1282,22 @@ The agent advertises GET https://127.0.0.1:4443/v1/health. If that returns
           <div class="row"><span>Biometric</span><span id="t-bio">WINDOWS HELLO</span></div>
           <div class="row"><span>State</span><span id="t-state">IDLE</span></div>
         </div>
+
+        <details class="receipt" style="margin-top: 1.5rem;">
+          <summary>Sharing this device?</summary>
+          <p style="margin-top: 0.5rem; font-size: 0.85rem; line-height: 1.5;">
+            Your Hawcx identity is bound to your <strong>Windows user account</strong> on this
+            machine, not to a specific fingerprint or face. If multiple humans share
+            <em>one</em> Windows account, the agent treats them as the same identity —
+            Windows Hello accepts any enrolled credential and the OS does not tell us
+            which one was presented.
+          </p>
+          <p style="margin-top: 0.5rem; font-size: 0.85rem; line-height: 1.5;">
+            For per-human isolation, give each person their own Windows user account.
+            DPAPI, the TPM, and the agent's storage are all already scoped per Windows
+            user, so no extra setup is needed once accounts are split.
+          </p>
+        </details>
       </section>
 
       <!-- ===== RIGHT COLUMN: console card with active screen ===== -->
@@ -1466,9 +1487,6 @@ app.post('/api/exchange', async (req, res) => {
  */
 async function exchangeCodeTolerant(authCode, codeVerifier) {
   const tokenUrl = oauthBaseUrl.replace(/\/+$/, '') + '/oauth2/token';
-  const body = new URLSearchParams();
-  body.append('code', authCode);
-  body.append('code_verifier', codeVerifier);
 
   const resp = await fetch(tokenUrl, {
     method: 'POST',
@@ -1476,7 +1494,7 @@ async function exchangeCodeTolerant(authCode, codeVerifier) {
       'Content-Type': 'application/x-www-form-urlencoded',
       'X-Config-Id': configId,
     },
-    body: body.toString(),
+    body: buildTokenRequestBody(authCode, codeVerifier),
   });
 
   if (!resp.ok) {
@@ -1489,15 +1507,11 @@ async function exchangeCodeTolerant(authCode, codeVerifier) {
     e.status = resp.status;
     throw e;
   }
+  // Wire-shape contract is unit-tested in lib/token-exchange.test.js — the
+  // helpers below fail loudly if upstream changes the response shape.
   const data = await resp.json();
-  const idToken = data.id_token;
-  if (!idToken) throw new Error('Response missing id_token');
-
-  // Decode the JWT payload (base64url middle segment). Signature verification
-  // is intentionally skipped here — see the function comment above.
-  const parts = String(idToken).split('.');
-  if (parts.length !== 3) throw new Error('Malformed id_token');
-  const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+  const idToken = extractIdToken(data);
+  const claims = decodeIdTokenClaims(idToken);
   return { idToken, claims };
 }
 

@@ -1,0 +1,424 @@
+# Hawcx Desktop Agent
+
+A Windows-only desktop daemon that **gates Hawcx authentication on Windows Hello** and owns the device-bound credential in TPM-resident hardware. Replaces the browser-side `@hawcx/core` UAK + ZKA crypto with a Rust agent so a Chrome user gets a sub-3-second biometric login that survives Incognito, browser-profile resets, and IndexedDB wipes.
+
+> **Status (2026-05-03):** Phase A.4 is the only enrollment path. UAK lives in the TPM as a P-256 NCrypt key (Microsoft Platform Crypto Provider). Hello-gates every sign-in. Falls back to a clean `502 TPM_REQUIRED` on TPM-less hardware.
+
+---
+
+## Table of contents
+
+- [What it does](#what-it-does)
+- [Repository layout](#repository-layout)
+- [System architecture](#system-architecture)
+- [Sign-in flow](#sign-in-flow)
+- [Enrollment flow (first run)](#enrollment-flow-first-run)
+- [Three independent stores — what "forget" means](#three-independent-stores--what-forget-means)
+- [Security model at a glance](#security-model-at-a-glance)
+- [Quick start](#quick-start)
+- [HTTP surface](#http-surface)
+- [Build & test](#build--test)
+- [Phase status](#phase-status)
+- [Where to look first](#where-to-look-first)
+- [Further reading](#further-reading)
+
+---
+
+## What it does
+
+| Concern | Without the agent | With the agent |
+|---|---|---|
+| **UAK storage** | WebCrypto keypair in IndexedDB, per browser profile | TPM-resident P-256 key (NCrypt, Platform Crypto Provider). Non-extractable. |
+| **Biometric gate** | None (or browser WebAuthn at the IDP's discretion) | Windows Hello fires *before* every sign-in via `UserConsentVerifier` |
+| **Incognito tab** | Treated as a new device → OTP required | Uses the same TPM-resident UAK → no OTP |
+| **Cross-browser** | Each Chrome / Edge / Firefox profile bootstraps independently | One TPM key shared by every browser on the same Windows account |
+| **Compromise of browser storage** | UAK extractable from disk | UAK never leaves the TPM; signing requires a Hello prompt |
+| **Sign-in latency** | Network + WebCrypto + IndexedDB | Network + Hello + NCrypt sign (sub-3-second goal) |
+
+The agent is invisible — tray icon only, no main window. Demo runs in any browser at `http://localhost:3000` and talks to the agent over loopback HTTPS.
+
+---
+
+## Repository layout
+
+```
+agent/                          Tauri 2 + Rust desktop daemon (tray-only)
+  src-tauri/
+    src/
+      main.rs                   Entry, tray, AppState wiring
+      server.rs                 axum + axum-server + rustls (127.0.0.1:4443)
+      tls.rs                    rcgen self-signed cert (10-year POC validity)
+      biometric.rs              UserConsentVerifier wrapper + presence cache
+      crypto.rs                 Ed25519 keygen + signing + base64url
+      storage.rs                KeyStore trait + DPAPI/TPM impls + DeviceRecord
+      tpm.rs                    KeyCredentialManager (Hello-bound AES wrap key)
+      ncrypt/                   Win32 NCrypt FFI for TPM-resident P-256 UAK
+        mod.rs                  NCryptBackend trait + RealBackend selection
+        real.rs                 Microsoft Platform Crypto Provider impl
+        mock.rs                 In-memory P-256 (tests only)
+      idp_client.rs             IdpClient trait + HawcxIdpClient + Mock
+      wire.rs                   IDP request/response shapes
+      zka.rs                    ZKA primitives (DH, HKDF, AES-GCM)
+      zka_a4.rs                 Phase A.4 — TPM-resident UAK enrollment
+      handlers/
+        health.rs               GET  /v1/health
+        presence.rs             POST /v1/presence_check
+        list_accounts.rs        GET  /v1/list_accounts
+        uak.rs                  POST /v1/uak_{create,lookup,derive,delete}
+        setup.rs                POST /v1/setup_device_full,
+                                POST /v1/device_challenge_full
+        enroll.rs               POST /v1/enroll          (legacy groundwork)
+        authenticate.rs         POST /v1/authenticate    (legacy groundwork)
+
+sdk-wrapper/                    TypeScript module loaded by the demo browser
+  src/
+    index.ts                    HawcxDesktopPresence (gate + listAccounts)
+    agent-client.ts             Localhost HTTPS client
+    crypto-storage.ts           AgentCryptoStorage (Phase A.3 proxy)
+
+demo-app/                       Vanilla JS + Express demo
+  server.js                     Express + tolerant /oauth2/token exchange
+  login.js                      @hawcx/core flow gated on the agent
+  vendor/hawcx-core/            Patched @hawcx/core (RemoteCryptoStorage hooks)
+
+docs/
+  README.md                     Older POC-only doc (kept for history)
+  ARCHITECTURE.md               Trait boundaries + spec section → code map
+  DEMO.md                       Step-by-step demo runbook
+  Hawcx_v1_Windows_Agent_Profile.md
+  SECURITY-ARCHITECTURE.md
+  POSITIONING-CLAIMS.md
+  superpowers/{plans,specs}/    Phase A.3, A.3.1, A.4 design + plan docs
+
+scripts/
+  dev-env.ps1                   Loads MSVC env (LIB/INCLUDE) for cargo
+  check-hawcx-core-drift.*      CI guard against upstream SDK drift
+
+CHANGELOG.md                    Backfilled history of every push
+CLAUDE.md                       Engineering notes — read before changing crypto
+hawcx-desktop-agent-poc-spec.md Original POC spec (source of truth for §refs)
+```
+
+---
+
+## System architecture
+
+```mermaid
+flowchart LR
+    subgraph Browser["Chrome / Edge — http://localhost:3000"]
+        Demo["demo-app login.js"]
+        SDK["@hawcx/core 2.4.1<br/>(vendored fork)"]
+        Wrapper["sdk-wrapper<br/>HawcxDesktopPresence"]
+    end
+
+    subgraph Agent["Rust agent — 127.0.0.1:4443 (loopback HTTPS only)"]
+        HTTP["axum router"]
+        Bio["biometric.rs<br/>UserConsentVerifier"]
+        TPM["ncrypt/real.rs<br/>P-256 UAK<br/>Microsoft Platform CSP"]
+        Storage["storage.rs<br/>DPAPI + TpmKeyStore"]
+        ZKA["zka_a4.rs<br/>DH + HKDF + AES-GCM"]
+    end
+
+    subgraph IDP["Hawcx IDP — https://&lt;tenant&gt;.hawcx.com"]
+        State["/v1/* state machine"]
+        OAuth["/oauth2/token"]
+        JWKS["/keys"]
+    end
+
+    subgraph DemoSrv["Demo Express server — :3000"]
+        Exchange["exchangeCodeTolerant<br/>(clock-skew safe)"]
+    end
+
+    Demo -->|"presence.gate(reason)"| Wrapper
+    Wrapper -->|loopback HTTPS| HTTP
+    HTTP --> Bio
+    HTTP --> ZKA
+    ZKA --> TPM
+    HTTP --> Storage
+    SDK -->|"X-Config-Id"| State
+    Demo -->|"/api/exchange"| DemoSrv
+    DemoSrv -->|"/oauth2/token"| OAuth
+    DemoSrv -->|"/keys (JWKS)"| JWKS
+```
+
+**Key boundaries:**
+
+- **Loopback only.** Agent binds `127.0.0.1:4443`; CORS allow-list pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.1 + §8.2.
+- **Hello in the agent process.** The browser never talks to Windows Hello directly. The agent calls `UserConsentVerifier::RequestVerificationAsync` and returns a presence outcome.
+- **UAK never leaves the TPM.** P-256 private key created with NCrypt + `MS_PLATFORM_CRYPTO_PROVIDER`, non-extractable, key-handle re-opened on demand and gated by Hello (`KeyCredentialManager` AES wrap key).
+
+---
+
+## Sign-in flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant B as Browser (login.js)
+    participant W as sdk-wrapper
+    participant A as Agent (127.0.0.1:4443)
+    participant H as Windows Hello
+    participant T as TPM (NCrypt)
+    participant S as @hawcx/core (vendored)
+    participant I as Hawcx IDP
+
+    U->>B: Click "Sign in with Hawcx"
+    B->>W: presence.gate({reason})
+    W->>A: GET /v1/health (500 ms timeout)
+    A-->>W: 200 {tpm_available:true, ...}
+    W->>A: POST /v1/presence_check
+    A->>H: UserConsentVerifier.RequestVerificationAsync
+    H-->>U: Hello prompt (face / fingerprint / PIN)
+    U-->>H: approve
+    H-->>A: Verified
+    A-->>W: {outcome:"verified"}
+    W-->>B: gate ok
+
+    B->>S: auth.start(email)
+    S->>I: select_method, enter_code, device_challenge
+    Note over S,A: Phase A.3 — SDK's CryptoStorage<br/>round-trips through the agent
+    S->>A: POST /v1/uak_derive (signs over TPM key)
+    A->>T: NCryptSignHash (P-256 ECDSA)
+    T-->>A: signature
+    A-->>S: derived bits
+    S->>I: submit_signature
+    I-->>S: {status:"completed", authCode}
+    S-->>B: getCompletion → {authCode, codeVerifier}
+
+    B->>+B: POST /api/exchange
+    B->>I: /oauth2/token (PKCE)
+    I-->>B: id_token (RS256)
+    B-->>U: "Welcome, {claims.email}"
+```
+
+**Latency budget (target):** ~3 seconds end-to-end on a warm cache. `/v1/health` is a sub-millisecond loopback round-trip; Hello dominates (~500 ms typical) when the presence cache is cold.
+
+---
+
+## Enrollment flow (first run)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as User
+    participant B as Browser
+    participant A as Agent
+    participant T as TPM (NCrypt)
+    participant I as Hawcx IDP
+
+    U->>B: Enter email, click "Sign in"
+    B->>A: presence.gate (Hello)
+    A-->>B: verified
+    B->>I: select_method → enter_code (OTP email)
+    U-->>B: Enter OTP code
+    B->>I: verify OTP
+    I-->>B: ok, request setup_device
+
+    B->>A: POST /v1/setup_device_full {email, configId}
+    A->>T: NCryptCreatePersistedKey (P-256, MS_PLATFORM_CRYPTO_PROVIDER)
+    T-->>A: TPM key handle
+    A->>T: NCryptExportKey (public bytes)
+    T-->>A: P-256 public key
+    A->>A: derive Ed25519 wrap_key, X25519 share, dfp,<br/>build keyset+hindex per Hawcx_v1 profile
+    A-->>B: setup_device payload
+    B->>I: /v1/setup_device
+    I-->>B: trusted
+
+    Note over U,T: From now on, every sign-in skips OTP<br/>because the IDP recognizes the TPM-bound public key.
+```
+
+**Three independent stores get populated:**
+
+```mermaid
+flowchart TD
+    Enroll[setup_device_full]
+    Enroll --> A1["Agent: DeviceRecord<br/>%APPDATA%/Hawcx/agent/&lt;sha256(email)&gt;.dev<br/>(TPM-wrapped via Hello key cred)"]
+    Enroll --> B1["Browser IndexedDB:<br/>SDK UAK (legacy) — Phase A.3 makes this<br/>round-trip to the agent"]
+    Enroll --> C1["IDP: trusted-device row<br/>(config_id, userid, dfp)"]
+
+    classDef agent fill:#dbeafe,stroke:#1e40af
+    classDef browser fill:#fef3c7,stroke:#a16207
+    classDef idp fill:#dcfce7,stroke:#166534
+    class A1 agent
+    class B1 browser
+    class C1 idp
+```
+
+---
+
+## Three independent stores — what "forget" means
+
+A single Hawcx account on a single browser+device combo has its enrollment state spread across three independent stores. **"Forget from tray" is a local-only picker removal** — it does not log the device out everywhere. (CLAUDE.md has the full discussion.)
+
+| Store | Owner | Cleared by tray "Forget"? | Cleared by DevTools wipe? |
+|---|:---:|:---:|:---:|
+| Agent `DeviceRecord` (TPM-wrapped) | Agent | yes | no |
+| SDK UAK (IndexedDB) | Browser | no | yes |
+| Trusted-device row | IDP | no | no |
+
+To actually force OTP again: revoke the device server-side via the Hawcx admin console.
+
+---
+
+## Security model at a glance
+
+| Property | Mechanism |
+|---|---|
+| Loopback bind | `127.0.0.1` only; rejects `0.0.0.0`. Spec §4.4.1. |
+| CORS allow-list | Pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.2. |
+| Self-signed cert | rcgen, 10-year POC validity, manual trust per `DEMO.md`. |
+| UAK at rest | TPM-resident P-256 (NCrypt, MS Platform Crypto Provider). Non-extractable. |
+| UAK use | Gated by Windows Hello via `KeyCredentialManager` AES wrap key. |
+| Legacy Ed25519 keys | DPAPI-wrapped at `%APPDATA%/Hawcx/agent/keys/<sha256(email)>.key`. |
+| Per-Windows-user isolation | DPAPI + Hello + NCrypt all scoped to the signed-in Windows account. Two humans on one PC need two Windows accounts (CLAUDE.md). |
+| Presence cache | 60 s TTL, scoped to `(config_id, email)`. Tunable in `biometric.rs`. |
+| Logging discipline | Never logs key bytes, decrypted material, signatures, or full challenges. Spec §4.10. |
+| TPM-less hardware | Returns `502 TPM_REQUIRED` from `/v1/setup_device_full` (Phase A.4). |
+| CI hygiene | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, demo contract tests, `@hawcx/core` drift detector. |
+
+---
+
+## Quick start
+
+Pre-reqs: Windows 11 with Hello configured, TPM 2.0, Rust 1.95+, Node.js 20+, VS 2022 Build Tools (C++ workload + Win11 SDK).
+
+```powershell
+# 1. Configure (from the Hawcx Admin Console → Project Settings)
+$env:HAWCX_CONFIG_ID = "..."
+$env:HAWCX_BASE_URL  = "https://<your-tenant>.hawcx.com/v1"
+
+# 2. Load MSVC env (every fresh shell, once)
+. .\scripts\dev-env.ps1
+
+# 3. Run the agent (tray icon appears; no main window)
+cd agent\src-tauri
+cargo install tauri-cli --version "^2.0" --locked   # one-time
+cd ..
+cargo tauri dev
+
+# 4. (separate shell) Build the wrapper + start the demo
+cd sdk-wrapper
+npm install ; npm run build
+cd ..\demo-app
+npm install ; npm start
+```
+
+Open <http://localhost:3000>. See [docs/DEMO.md](docs/DEMO.md) for the cert-trust step (admin) so the Hello pre-gate fires.
+
+---
+
+## HTTP surface
+
+All endpoints live on `https://127.0.0.1:4443`. CORS is pinned. `X-Config-Id` is forwarded for IDP calls.
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET`  | `/v1/health` | Liveness + capability advertisement (`tpm_available`, supported methods). |
+| `POST` | `/v1/presence_check` | Fire Hello; return `verified` / `cancelled`. Used by `presence.gate()`. |
+| `GET`  | `/v1/list_accounts` | Picker rows (one entry per enrolled `(config_id, email)`). |
+| `POST` | `/v1/uak_create` | Create UAK for `(config_id, email)`. |
+| `POST` | `/v1/uak_lookup` | Has UAK? (cheap read, no Hello). |
+| `POST` | `/v1/uak_derive` | Sign over the TPM key (Hello-gated). |
+| `POST` | `/v1/uak_delete` | Forget from picker (local-only; see CLAUDE.md). |
+| `POST` | `/v1/setup_device_full` | Phase A.4 — full Rust enrollment with TPM-resident UAK. Returns 502 `TPM_REQUIRED` on TPM-less hosts. |
+| `POST` | `/v1/device_challenge_full` | Phase A.4 — full Rust challenge response. |
+| `POST` | `/v1/enroll`, `/v1/authenticate` | Legacy groundwork (kept for back-compat tests). |
+
+---
+
+## Build & test
+
+```powershell
+. .\scripts\dev-env.ps1     # MSVC env (Windows only)
+
+cd agent\src-tauri
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+cd ..\..\sdk-wrapper
+npm test                    # vitest
+
+cd ..\demo-app
+npm test                    # contract tests for /oauth2/token wire shape
+```
+
+CI (`.github/workflows/agent-ci.yml`) runs all three on push.
+
+---
+
+## Phase status
+
+```mermaid
+gantt
+    title Phase progress
+    dateFormat  YYYY-MM-DD
+    axisFormat  %m-%d
+
+    section POC scaffold
+    Tauri tray + loopback HTTPS         :done, 2026-04-29, 2d
+    Hello + DPAPI + IDP client          :done, 2026-04-30, 2d
+
+    section Phase A.3 — agent as UAK store
+    CryptoStorage proxy fork            :done, 2026-05-01, 1d
+    Enable by default (PR #2)           :done, 2026-05-01, 1d
+    Cleanup legacy A.2 hooks (PR #3)    :done, 2026-05-01, 1d
+
+    section Phase A.3.1 — full byte-exact enrollment
+    Setup + challenge handlers          :done, 2026-05-02, 1d
+    Toggle + IDP wire algorithm fix     :done, 2026-05-02, 1d
+    Enable by default (PR #6)           :done, 2026-05-02, 1d
+
+    section Phase A.4 — TPM-resident UAK
+    NCrypt FFI + MockBackend            :done, 2026-05-02, 1d
+    zka_a4 + handlers                   :done, 2026-05-02, 1d
+    NCrypt KDF_HKDF + 2-of-2 XOR        :done, 2026-05-02, 1d
+    Enable by default (PR #9)           :done, 2026-05-03, 1d
+    Drop legacy A.3.1 toggle (PR #10)   :done, 2026-05-03, 1d
+    UAK_LOST recovery + telemetry       :done, 2026-05-03, 1d
+
+    section Hardening
+    CI workflow + drift detector        :done, 2026-05-03, 1d
+    Demo contract tests                 :done, 2026-05-03, 1d
+```
+
+| Phase | State | Default | Notes |
+|---|---|---|---|
+| POC (1–9) | shipped | — | Tray, loopback HTTPS, Hello, DPAPI, IDP client, demo |
+| A.3 — agent owns UAK | shipped | **on** | `RemoteCryptoStorage` round-trips browser SDK reads/writes through the agent |
+| A.3.1 — full byte-exact device challenge | shipped | **on** (then retired by A.4) | Agent computes `keyset` + `hindex` to match SDK byte-for-byte |
+| A.4 — TPM-resident UAK | shipped | **on** | Sole enrollment path. P-256 NCrypt key, Hello-gated. `tpm_available=false` returns 502 `TPM_REQUIRED`. |
+| A.5 — multi-account picker | shipped | **on** | Tray submenu + `/v1/list_accounts` |
+| A.6 — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
+| A.7 — IDP-side device revoke | not started | — | Would let "Forget" mean "log out everywhere" |
+
+See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
+
+---
+
+## Where to look first
+
+| Symptom | File |
+|---|---|
+| Hello fires more than expected | [agent/src-tauri/src/biometric.rs](agent/src-tauri/src/biometric.rs) (presence cache) and [agent/src-tauri/src/tpm.rs](agent/src-tauri/src/tpm.rs) (per-credential AES wrap-key cache) |
+| Picker shows wrong/stale accounts | [agent/src-tauri/src/storage.rs](agent/src-tauri/src/storage.rs) — `TpmKeyStore::list_accounts` reads `*.meta` sidecars |
+| OTP fires every login despite enrollment | TPM didn't ship — health endpoint will report `tpm_available:false`. See [docs/Hawcx_v1_Windows_Agent_Profile.md](docs/Hawcx_v1_Windows_Agent_Profile.md). |
+| Demo `Token not yet valid` 502 | Clock skew. See `exchangeCodeTolerant` in [demo-app/server.js](demo-app/server.js). |
+| Tray menu missing an account | Menu rebuilds only on enroll/forget. Restart the agent. |
+| NCrypt operation failed | New telemetry tags every NCrypt failure with the underlying NTSTATUS — grep agent logs for `ncrypt_error`. |
+
+---
+
+## Further reading
+
+- [hawcx-desktop-agent-poc-spec.md](hawcx-desktop-agent-poc-spec.md) — original POC spec
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — trait boundaries + spec § → code map
+- [docs/DEMO.md](docs/DEMO.md) — runbook (cert trust, env vars, expected output)
+- [docs/Hawcx_v1_Windows_Agent_Profile.md](docs/Hawcx_v1_Windows_Agent_Profile.md) — Phase A.4 NCrypt + KDF + 2-of-2 XOR profile
+- [docs/SECURITY-ARCHITECTURE.md](docs/SECURITY-ARCHITECTURE.md) — threat model
+- [docs/POSITIONING-CLAIMS.md](docs/POSITIONING-CLAIMS.md) — what we can and cannot claim externally
+- [docs/superpowers/specs/](docs/superpowers/specs/) — Phase A.3, A.4 design specs
+- [docs/superpowers/plans/](docs/superpowers/plans/) — Phase A.3, A.3.1, A.4 implementation plans
+- [CLAUDE.md](CLAUDE.md) — engineering notes; **read before changing crypto, TPM, or DPAPI code**
+- [CHANGELOG.md](CHANGELOG.md) — every push, in reverse chronological order

@@ -6,6 +6,32 @@ anything that's already been settled.
 
 ---
 
+## Documentation discipline (READ FIRST)
+
+**Before every `git push` (or before opening / updating a PR), update both
+`README.md` and `CHANGELOG.md` to reflect the change.** This is non-negotiable
+for any commit that lands on `main` or is heading there.
+
+- `README.md` is the public-facing entry point. If a change alters the HTTP
+  surface, the security model, the build steps, the phase status, the
+  on-disk layout, or any of the mermaid diagrams' truth, edit the README in
+  the same commit (or, at the latest, the same branch before merge).
+- `CHANGELOG.md` is the per-push history. New work goes under
+  `[Unreleased]`. On merge, rename `[Unreleased]` to a dated phase heading
+  (`## Phase X — short description — YYYY-MM-DD`) and start a fresh empty
+  `[Unreleased]` block. Keep entries grouped by `Added` / `Changed` /
+  `Fixed` / `Documentation` / `Cleanup` / `Merged via`. Reference commit
+  short SHAs and PR numbers.
+- If a change is purely internal (refactor, formatting, comment-only) and
+  *neither* file would gain anything from an entry, say so explicitly in
+  the commit body so future-you doesn't wonder why the docs were skipped.
+
+This rule exists because the agent's threat model, UAK story, and demo
+flow all live in the README's diagrams — silent drift between code and
+diagram is a real correctness bug, not a doc-ergonomics issue.
+
+---
+
 ## Multi-user biometric isolation on a shared device
 
 **Question that came up:** "Can two physical humans (e.g. spouses sharing a

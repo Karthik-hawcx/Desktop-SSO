@@ -1,5 +1,7 @@
 # Phase A.3.1 Option 2 — Implementation Plan (PR 1: dark merge)
 
+**Status: ✅ Complete.** Shipped via PRs #4 (dark merge) → #5 (hotfix: toggle no-op + algorithm rename) → #6 (default flip). Inline checkboxes were not ticked during execution; the merged commits on `main` are authoritative. Phase A.4 supersedes the `ENABLE_AGENT_FULL_BYTEEXACT` toggle described here — the toggle was removed in A.4 PR #10.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Spec:** [`docs/superpowers/specs/2026-05-02-phase-a3-1-full-byte-exact-design.md`](../specs/2026-05-02-phase-a3-1-full-byte-exact-design.md) (commit `400e737`).
