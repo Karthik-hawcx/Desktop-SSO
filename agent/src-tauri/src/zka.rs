@@ -242,6 +242,13 @@ pub struct ChallengeOutcome {
 }
 
 /// Phase A.3.1 — agent runs the full setup_device flow end-to-end.
+///
+/// Post-PR-3 cleanup: this function has no production callers — the
+/// only enrollment path is `zka_a4::setup_device`. Kept for the unit
+/// tests that exercise the algorithm against the legacy X25519 ECDH
+/// recipe (a useful regression baseline). `#[allow(dead_code)]` so
+/// clippy doesn't trip on the unused public symbol.
+#[allow(dead_code)]
 /// Generates a fresh UAK, peer keypair, Ed25519 signing keypair; derives
 /// sk0/sk1/sk2/hds/dfp; builds keyset + hindex; returns the SDK-bound
 /// tuple plus the persistable record.

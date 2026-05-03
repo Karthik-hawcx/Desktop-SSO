@@ -111,16 +111,13 @@ fn main() {
             info!("Phase A.4 NCrypt RealBackend installed (TPM-resident UAK available)");
             ncrypt::install_default(Arc::new(b));
         }
-        Err(e) if cfg.tpm_resident_uak => {
+        Err(e) => {
             tracing::warn!(
                 error = %e,
-                "HAWCX_TPM_RESIDENT_UAK is set but no TPM is available — \
-                 /v1/setup_device_full will return 502 TPM_REQUIRED. \
-                 Unset HAWCX_TPM_RESIDENT_UAK to enroll via the A.3.1 path."
+                "TPM unavailable — /v1/setup_device_full will return 502 TPM_REQUIRED \
+                 for any new enrollment. Existing A.3.1 records continue to work at \
+                 challenge time via record-shape dispatch."
             );
-        }
-        Err(e) => {
-            info!(error = %e, "NCrypt RealBackend unavailable; A.3.1 path will be used.");
         }
     }
 
