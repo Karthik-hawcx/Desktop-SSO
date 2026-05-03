@@ -66,6 +66,7 @@ function setTelemetry(state) {
     if (dlAgent) dlAgent.textContent = state.agent;
   }
   if (state.tenant !== undefined) t('t-tenant', state.tenant);
+  if (state.tpm !== undefined) t('t-tpm', state.tpm);
   if (state.bio !== undefined) t('t-bio', state.bio);
   if (state.flow !== undefined) t('t-state', state.flow);
 }
@@ -260,13 +261,47 @@ let flowSawInputStep = false;
 init().catch((e) => console.warn('init:', e));
 
 async function init() {
-  const reachable = await probeAgentFresh();
-  setTelemetry({ agent: reachable ? 'ONLINE' : 'OFFLINE' });
+  const health = await fetchAgentHealth();
+  const reachable = health !== null;
+  setTelemetry({ agent: reachable ? 'ONLINE' : 'OFFLINE', tpm: tpmStateFromHealth(health) });
   setAgentBanner(!reachable);
   await renderAccountPicker();
   const accounts = await presence.listAccounts();
   document.body.dataset.hasAccounts = accounts.length ? 'true' : 'false';
   setScreen(accounts.length ? 'picker' : 'landing');
+}
+
+/// Fetch /v1/health and return the parsed body, or null if unreachable.
+/// 600ms timeout matches probeAgentFresh.
+async function fetchAgentHealth() {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 600);
+    const resp = await fetch('https://127.0.0.1:4443/v1/health', {
+      method: 'GET',
+      signal: ctrl.signal,
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+/// Map /v1/health TPM fields onto a 4-state telemetry label.
+//   ACTIVE  — agent has a TPM AND HAWCX_TPM_RESIDENT_UAK is on (A.4 path live).
+//   STANDBY — agent has a TPM but the toggle is off (A.3.1 path).
+//   NO TPM  — TPM-less Windows, or RealBackend init failed.
+//   —       — agent unreachable, can't tell.
+function tpmStateFromHealth(health) {
+  if (!health) return '—';
+  if (health.tpm_resident_uak) return 'ACTIVE';
+  if (health.tpm_available) return 'STANDBY';
+  return 'NO TPM';
 }
 
 // presence.isAvailable() caches the result for the page lifetime via the
@@ -320,8 +355,9 @@ document.addEventListener('click', async (evt) => {
   } else if (action === 'retry-agent') {
     target.disabled = true;
     target.textContent = 'Checking…';
-    const ok = await probeAgentFresh();
-    setTelemetry({ agent: ok ? 'ONLINE' : 'OFFLINE' });
+    const health = await fetchAgentHealth();
+    const ok = health !== null;
+    setTelemetry({ agent: ok ? 'ONLINE' : 'OFFLINE', tpm: tpmStateFromHealth(health) });
     setAgentBanner(!ok);
     target.disabled = false;
     target.textContent = 'Re-check';
@@ -451,38 +487,31 @@ async function signInWithAccount(account) {
   tcReset();
   setScreen('verifying');
   workingTitle.textContent = `Signing in as ${account.email}`;
-  workingSub.textContent = 'Each step happens automatically — Hello fires when needed.';
-  setTelemetry({ flow: 'AWAITING HELLO', bio: 'PROMPTING' });
+  workingSub.textContent = 'Hello fires once when the agent unwraps your device key.';
+  setTelemetry({ flow: 'CONTACTING AGENT', bio: 'AWAITING' });
   status.textContent = `Initiating Hawcx clearance for ${account.email}`;
 
+  // Single-Hello flow: skip the pre-flight presence prompt. The agent's
+  // wrap-key derivation (tpm.rs) inside /v1/device_challenge_full fires
+  // the cryptographic Hello, which is the load-bearing one. The picker
+  // click already established account context; a second pre-flight
+  // Hello with custom reason text would be UI sugar at the cost of a
+  // duplicate prompt.
   tcAdvance('agent');
-  const gate = await presence.gate(`Sign in to Hawcx as ${account.email}`, {
-    configId: account.config_id,
-    email: account.email,
-  });
-  if (gate.outcome === 'cancelled') {
-    tcFail('hello');
-    setTelemetry({ bio: 'CANCELLED', flow: 'IDLE' });
-    status.textContent = 'Hello prompt cancelled. Sign-in aborted.';
-    button.disabled = false;
-    setScreen('picker');
-    return;
-  }
-  if (gate.outcome === 'agent_unavailable') {
+  const agentReady = await presence.isAvailable();
+  if (!agentReady) {
     agentUsedThisFlow = false;
     setTelemetry({ agent: 'OFFLINE', bio: 'SKIPPED' });
     status.textContent = 'Desktop agent unavailable, continuing in browser fallback.';
-  } else if (gate.outcome === 'agent_error') {
-    agentUsedThisFlow = false;
-    setTelemetry({ bio: 'ERROR' });
-    status.textContent = `Agent error: ${gate.detail ?? 'unknown'}. Continuing in browser.`;
   } else {
     flyBrandMark();
-    setTelemetry({ bio: 'VERIFIED', flow: 'EXCHANGING' });
-    status.textContent = 'Hello verified. Negotiating session with Hawcx…';
-    workingSub.textContent = 'Hello verified — talking to Hawcx…';
+    setTelemetry({ flow: 'EXCHANGING' });
+    status.textContent = 'Agent online — Hello will fire during the device challenge.';
+    workingSub.textContent = 'Negotiating with Hawcx — Hello fires when the agent decrypts your device key.';
     // Staggered tick: hello → tpm → sign → idp, each ~120ms apart so the
-    // user sees the chain animate rather than flipping instantly.
+    // user sees the chain animate rather than flipping instantly. The
+    // 'hello' tick advances optimistically; if the user cancels Hello
+    // mid-flow, the SDK error handler will mark it failed.
     tcAdvanceStaggered('idp', 120);
   }
   await auth.start(account.email);
@@ -593,36 +622,22 @@ form.addEventListener('submit', async (evt) => {
   );
 
   if (isAlreadyEnrolled) {
-    workingSub.textContent = 'Each step happens automatically — Hello fires when needed.';
-    setTelemetry({ flow: 'AWAITING HELLO', bio: 'PROMPTING' });
+    workingSub.textContent = 'Hello fires once when the agent unwraps your device key.';
+    setTelemetry({ flow: 'CONTACTING AGENT', bio: 'AWAITING' });
 
+    // Single-Hello flow — see signInWithAccount() for rationale.
     tcAdvance('agent');
-    const gate = await presence.gate(`Sign in to Hawcx as ${email}`, {
-      configId: window.__HAWCX_CONFIG_ID__,
-      email,
-    });
-    if (gate.outcome === 'cancelled') {
-      tcFail('hello');
-      setTelemetry({ bio: 'CANCELLED', flow: 'IDLE' });
-      status.textContent = 'Hello prompt cancelled. Sign-in aborted.';
-      button.disabled = false;
-      setScreen('email');
-      return;
-    }
-    if (gate.outcome === 'agent_unavailable') {
+    const agentReady = await presence.isAvailable();
+    if (!agentReady) {
       agentUsedThisFlow = false;
       setTelemetry({ agent: 'OFFLINE', bio: 'SKIPPED' });
       status.textContent = 'Desktop agent unavailable, continuing in browser fallback.';
-    } else if (gate.outcome === 'agent_error') {
-      agentUsedThisFlow = false;
-      setTelemetry({ bio: 'ERROR' });
-      status.textContent = `Agent error: ${gate.detail ?? 'unknown'}. Continuing in browser.`;
     } else {
       flyBrandMark();
       agentUsedThisFlow = true;
-      setTelemetry({ bio: 'VERIFIED', flow: 'EXCHANGING' });
-      status.textContent = 'Hello verified. Negotiating session with Hawcx…';
-      workingSub.textContent = 'Hello verified — talking to Hawcx…';
+      setTelemetry({ flow: 'EXCHANGING' });
+      status.textContent = 'Agent online — Hello will fire during the device challenge.';
+      workingSub.textContent = 'Negotiating with Hawcx — Hello fires when the agent decrypts your device key.';
       tcAdvance('idp');
     }
   } else {
