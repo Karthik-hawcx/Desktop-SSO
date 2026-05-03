@@ -511,7 +511,8 @@ async function signInWithAccount(account) {
     // Staggered tick: hello → tpm → sign → idp, each ~120ms apart so the
     // user sees the chain animate rather than flipping instantly. The
     // 'hello' tick advances optimistically; if the user cancels Hello
-    // mid-flow, the SDK error handler will mark it failed.
+    // inside `device_challenge_full`, the SDK error handler calls
+    // `tcFail('hello')` to mark the chain broken at that stage.
     tcAdvanceStaggered('idp', 120);
   }
   await auth.start(account.email);
@@ -545,14 +546,30 @@ auth.onStateChange((state) => {
   }
   if (state.status === 'error') {
     const msg = state.error?.message ?? 'unknown error';
-    status.textContent = `Error: ${msg}`;
-    setTelemetry({ flow: 'ERROR' });
+    // Hello cancel surfaces here as an SDK error (post the single-Hello
+    // refactor — the demo no longer has a typed `cancelled` outcome from a
+    // pre-flight gate). The error message carries the cancel signal in
+    // most state-machine flavors; we treat any error during the verify
+    // screen as "Hello chain broke" and fail the 'hello' tick so the
+    // trust-chain visualization stops at the right stage.
+    const looksLikeCancel = /cancel|hello.*declined|user.*decline/i.test(msg);
+    status.textContent = looksLikeCancel
+      ? 'Hello prompt cancelled. Sign-in aborted.'
+      : `Error: ${msg}`;
+    setTelemetry({
+      flow: looksLikeCancel ? 'IDLE' : 'ERROR',
+      bio: looksLikeCancel ? 'CANCELLED' : 'ERROR',
+    });
+    tcFail('hello');
     button.disabled = false;
-    setScreen('email');
+    // Recover to the screen the user came from. Picker-originated sign-ins
+    // return to the picker (preserves account-browsing context); form-
+    // submit flows return to email entry.
+    setScreen(flowFromPicker ? 'picker' : 'email');
     return;
   }
   if (state.status === 'completed') {
-    setTelemetry({ flow: 'COMPLETED' });
+    setTelemetry({ flow: 'COMPLETED', bio: 'VERIFIED' });
     status.textContent = 'Exchanging authorization code…';
     workingSub.textContent = 'Exchanging code for ID token…';
     tcAdvance('exchange');
