@@ -8,7 +8,18 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
-_Nothing pending. The most recent merged work is under [Phase A.4 hardening (2026-05-03)](#phase-a4-hardening--2026-05-03)._
+### Added
+- Tray icon now renders a red-dot badge variant when no TPM is available, so the user gets a state signal before clicking. New `tray_icon.rs` module embeds the base `tray-256.png` at compile time and composites the badge at startup via the `image` crate.
+- Tray submenu rows now show a "X ago" suffix per account, sourced from a new `last_used_at_ms` field on `DeviceRecordMeta` / `AccountSummary`. Bumped on every successful `challenge_handler` via the new `KeyStore::touch_last_used` method (TpmKeyStore rewrites the plaintext `.meta` sidecar; DpapiKeyStore is a no-op fallback). Records enrolled before this field landed render their `enrolled_at_ms` instead of "57 years ago".
+- `format_relative_time` helper in `main.rs` for the "just now / Nm / Nh / Nd / YYYY-MM-DD" rendering, with unit tests covering the cutoffs.
+- Demo: **Three-preconditions attestation panel** in the left brief column. Mirrors `SECURITY-ARCHITECTURE.md §1` — three cards (I Windows user unlocked / II Hello passed / III TPM present, key non-extractable) flip status independently from a single `/v1/health` document, plus a §12 algorithm-constants strip (`profile · kdf · wrap · sig · kex · ksp · dfp · split`). Quotes the §1 claim verbatim underneath. Refreshes on init, on the agent-banner Re-check button, and on every successful sign-in.
+- `/v1/health` now returns a `preconditions` block with `last_hello_age_seconds`, the static `profile` constants (`Hawcx_v1_Windows_Agent_Profile`, `HKDF-SHA256`, `AES-GCM-256`, `Ed25519`, `X25519`, `v@1`, `2-of-2 XOR`), and a `tpm` block (`available`, `provider`, `export_policy`, `ready_to_sign`). All static or derived from the existing presence cache — no new TPM round-trips, no key bytes exposed.
+- Plan: `docs/superpowers/plans/2026-05-04-try-to-break-it-panel.md` — implementation plan for the §7-aligned attacker-scenario panel (4 PRs, env-flag-gated `_debug` router on the agent, side-by-side scenario rows in the demo).
+
+### Changed
+- Tray tooltip now appends `TPM ready` or `TPM unavailable` so screen-readers and hover-only users get the same signal as the visual badge.
+- Tray Accounts submenu sort is now most-recently-USED first (was: most-recently-enrolled). The row a user is most likely to click bubbles to the top.
+- `challenge_handler` emits the existing `device-enrolled` Tauri event on every successful sign-in (overloaded as a generic "tray needs to refresh") so timestamps stay current.
 
 ---
 

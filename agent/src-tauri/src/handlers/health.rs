@@ -18,10 +18,65 @@ pub struct HealthResponse {
     /// indicates "is the A.4 path active". On TPM-less boxes the agent
     /// returns 502 TPM_REQUIRED from /v1/setup_device_full.
     tpm_available: bool,
+    /// Static profile/algorithm attestation surfaced for the demo's
+    /// "three preconditions" panel and the §12 algorithm-constants strip.
+    /// These values are properties of the *code*, not of the running host
+    /// — equivalent to a build-time manifest. Safe to expose; they tell
+    /// an evaluator which Hawcx_v1_Windows_Agent_Profile we implement
+    /// without revealing any per-session state.
+    preconditions: Preconditions,
+}
+
+#[derive(Serialize)]
+pub struct Preconditions {
+    /// Whether a Hello presence verification is recent enough that a
+    /// signature against the TPM-resident UAK could complete *now* without
+    /// a fresh prompt. `None` when no Hello has been observed since startup
+    /// or the last cache clear. See `biometric.rs::last_presence_seconds`.
+    /// Field is the age in seconds; `null` means "no recent Hello".
+    last_hello_age_seconds: Option<u64>,
+    /// Crypto profile constants. Static; mirrors §12 of
+    /// `docs/SECURITY-ARCHITECTURE.md`.
+    profile: Profile,
+    /// Per-host TPM/KSP details. `provider`/`export_policy` are present
+    /// only when a real backend is installed (TPM-less hosts get nulls).
+    tpm: Tpm,
+}
+
+#[derive(Serialize)]
+pub struct Profile {
+    /// Hawcx Windows Agent Profile version we implement. Bump when the
+    /// algorithm choices below change in a wire-incompatible way.
+    profile: &'static str,
+    kdf: &'static str,
+    wrap: &'static str,
+    sig: &'static str,
+    kex: &'static str,
+    dfp_version: &'static str,
+    split: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct Tpm {
+    available: bool,
+    /// NCrypt KSP name when `available` is true. Static — we only ever
+    /// open keys via `MS_PLATFORM_CRYPTO_PROVIDER`.
+    provider: Option<&'static str>,
+    /// `NCRYPT_EXPORT_POLICY_PROPERTY` set on every UAK at create time.
+    /// Static `0` — non-extractable. The field is `null` on TPM-less hosts
+    /// because no key is ever created there.
+    export_policy: Option<u32>,
+    /// True only when both `available` is true AND a recent Hello sits in
+    /// the presence cache. The single boolean a UI can colour-code green
+    /// to mean "all three preconditions are satisfied right now".
+    ready_to_sign: bool,
 }
 
 pub async fn handler(State(_): State<AppState>) -> Json<HealthResponse> {
     let tpm_available = crate::ncrypt::is_available();
+    let last_hello_age_seconds = crate::biometric::last_presence_seconds();
+    let ready_to_sign = tpm_available && last_hello_age_seconds.is_some();
+
     Json(HealthResponse {
         status: "ready",
         version: env!("CARGO_PKG_VERSION"),
@@ -38,5 +93,23 @@ pub async fn handler(State(_): State<AppState>) -> Json<HealthResponse> {
             "device_challenge_full",
         ],
         tpm_available,
+        preconditions: Preconditions {
+            last_hello_age_seconds,
+            profile: Profile {
+                profile: "Hawcx_v1_Windows_Agent_Profile",
+                kdf: "HKDF-SHA256",
+                wrap: "AES-GCM-256",
+                sig: "Ed25519",
+                kex: "X25519",
+                dfp_version: "v@1",
+                split: "2-of-2 XOR",
+            },
+            tpm: Tpm {
+                available: tpm_available,
+                provider: tpm_available.then_some("MS_PLATFORM_CRYPTO_PROVIDER"),
+                export_policy: tpm_available.then_some(0),
+                ready_to_sign,
+            },
+        },
     })
 }

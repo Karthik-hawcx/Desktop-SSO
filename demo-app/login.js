@@ -70,6 +70,88 @@ function setTelemetry(state) {
   if (state.bio !== undefined) t('t-bio', state.bio);
   if (state.flow !== undefined) t('t-state', state.flow);
 }
+
+// === Three-preconditions attestation panel ==============================
+// Mirrors SECURITY-ARCHITECTURE.md §1: a signature is impossible without
+// (I) Windows user unlocked, (II) Hello passed, (III) TPM present + key
+// non-extractable. Each card flips state independently from a single
+// /v1/health document; pass `null` for "agent unreachable, all unknown".
+function setAttestation(health) {
+  const setCard = (id, state, pill, detail) => {
+    const card = document.querySelector(`.attest-card[data-cond="${id}"]`);
+    if (card) card.dataset.state = state;
+    const p = document.getElementById(`attest-${id}-pill`);
+    if (p) p.textContent = pill;
+    const d = document.getElementById(`attest-${id}-detail`);
+    if (d && detail !== undefined) d.textContent = detail;
+  };
+  const setChip = (id, v) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = v;
+  };
+
+  if (!health) {
+    // Agent unreachable: I = bad (we can't prove the user is unlocked
+    // because there's no agent to ask). II + III collapse to unknown.
+    setCard('user',  'bad',  'OFFLINE', 'Agent not reachable on 127.0.0.1:4443');
+    setCard('hello', 'idle', 'UNKNOWN', 'Awaiting agent');
+    setCard('tpm',   'idle', 'UNKNOWN', 'Awaiting agent');
+    ['profile', 'kdf', 'wrap', 'sig', 'kex', 'ksp', 'dfp', 'split'].forEach((k) => setChip(`ps-${k}`, '—'));
+    return;
+  }
+
+  // I — Windows user unlocked.
+  // The agent runs in the user's session; reachability ⇒ session active.
+  setCard('user', 'ok', 'READY', `Agent v${health.version || '0.1.0'} on 127.0.0.1:4443`);
+
+  // II — Hello passed. preconditions.last_hello_age_seconds is null when
+  // no Hello has been observed since startup or last cache clear.
+  const age = health.preconditions?.last_hello_age_seconds;
+  if (typeof age === 'number') {
+    const fresh = age <= 60;
+    setCard(
+      'hello',
+      fresh ? 'ok' : 'warn',
+      fresh ? 'VERIFIED' : 'STALE',
+      `Last presence ${age}s ago${fresh ? ' (60s TTL)' : ''}`
+    );
+  } else {
+    setCard('hello', 'warn', 'WAITING', 'No Hello observed this session');
+  }
+
+  // III — TPM present + key non-extractable.
+  const tpm = health.preconditions?.tpm;
+  if (tpm?.available) {
+    const provider = tpm.provider || 'MS_PLATFORM_CRYPTO_PROVIDER';
+    const policy = (tpm.export_policy ?? 0);
+    setCard(
+      'tpm',
+      'ok',
+      'BOUND',
+      `${provider} · export_policy=${policy} (non-extractable)`
+    );
+  } else {
+    setCard(
+      'tpm',
+      'bad',
+      'NO TPM',
+      '/v1/setup_device_full will return 502 TPM_REQUIRED'
+    );
+  }
+
+  // §12 algorithm-constants strip.
+  const p = health.preconditions?.profile;
+  if (p) {
+    setChip('ps-profile', p.profile);
+    setChip('ps-kdf', p.kdf);
+    setChip('ps-wrap', p.wrap);
+    setChip('ps-sig', p.sig);
+    setChip('ps-kex', p.kex);
+    setChip('ps-dfp', p.dfp_version);
+    setChip('ps-split', p.split);
+  }
+  setChip('ps-ksp', tpm?.provider || (tpm?.available ? 'MS_PLATFORM_CRYPTO_PROVIDER' : 'unavailable'));
+}
 // Initial telemetry
 const tenantShort = (window.__HAWCX_CONFIG_ID__ || '—').slice(0, 8) + '…';
 setTelemetry({ tenant: tenantShort, flow: 'IDLE' });
@@ -264,6 +346,7 @@ async function init() {
   const health = await fetchAgentHealth();
   const reachable = health !== null;
   setTelemetry({ agent: reachable ? 'ONLINE' : 'OFFLINE', tpm: tpmStateFromHealth(health) });
+  setAttestation(health);
   setAgentBanner(!reachable);
   await renderAccountPicker();
   const accounts = await presence.listAccounts();
@@ -361,6 +444,7 @@ document.addEventListener('click', async (evt) => {
     const health = await fetchAgentHealth();
     const ok = health !== null;
     setTelemetry({ agent: ok ? 'ONLINE' : 'OFFLINE', tpm: tpmStateFromHealth(health) });
+    setAttestation(health);
     setAgentBanner(!ok);
     target.disabled = false;
     target.textContent = 'Re-check';
@@ -573,6 +657,10 @@ auth.onStateChange((state) => {
   }
   if (state.status === 'completed') {
     setTelemetry({ flow: 'COMPLETED', bio: 'VERIFIED' });
+    // Refresh the three-preconditions panel so card II flips to VERIFIED
+    // with a fresh "Last presence Ns ago" — the agent's presence cache
+    // was just populated by the gate that drove this flow.
+    fetchAgentHealth().then(setAttestation).catch(() => {});
     status.textContent = 'Exchanging authorization code…';
     workingSub.textContent = 'Exchanging code for ID token…';
     tcAdvance('exchange');

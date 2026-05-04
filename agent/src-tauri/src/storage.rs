@@ -54,6 +54,11 @@ pub struct AccountSummary {
     pub algorithm: String,
     pub enrolled_at_ms: i64,
     pub expires_at_ms: i64,
+    /// Phase A.4 hardening — Unix-millis at the most recent successful
+    /// `challenge_handler` for this `(config_id, email)`. Powers the
+    /// "X minutes ago" suffix in the tray picker.
+    /// Zero for records enrolled before this field landed.
+    pub last_used_at_ms: i64,
 }
 
 pub trait KeyStore: Send + Sync {
@@ -97,6 +102,22 @@ pub trait KeyStore: Send + Sync {
     /// Idempotent (no-op if the key did not exist). Default impl is a
     /// no-op for stores that don't manage NCrypt keys (e.g. DpapiKeyStore).
     fn delete_tpm_key(&self, _tpm_key_handle_name: &str) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Phase A.4 hardening — bump `last_used_at_ms` for `(config_id,
+    /// email)` to the current wall-clock time. Called from
+    /// `challenge_handler` on every successful sign-in so the tray
+    /// picker can render "X minutes ago" per row. Cheap by design: must
+    /// not fire Hello (it runs after the Hello-gated wrap-key load) and
+    /// must not require decrypting the encrypted DeviceRecord.
+    /// Default impl is a no-op for stores without an unwrapped sidecar.
+    fn touch_last_used(
+        &self,
+        _config_id: &str,
+        _email: &str,
+        _now_ms: i64,
+    ) -> Result<(), StoreError> {
         Ok(())
     }
 }
@@ -254,12 +275,19 @@ impl KeyStore for DpapiKeyStore {
                 continue;
             };
 
+            // DpapiKeyStore has no plaintext sidecar to record
+            // last_used_at_ms in (the wrapped DeviceRecord is the only
+            // surface, and rewriting it on every sign-in would round-trip
+            // through DPAPI for picker-only metadata). Fall back to
+            // enrolled_at_ms — the picker still gets a "X ago" string,
+            // it just won't reflect post-enrollment usage.
             accounts.push(AccountSummary {
                 config_id: record.config_id,
                 email: record.email,
                 algorithm: record.algorithm_type,
                 enrolled_at_ms: record.enrolled_at_ms,
                 expires_at_ms: record.expires_at_ms,
+                last_used_at_ms: record.enrolled_at_ms,
             });
         }
 
@@ -326,6 +354,12 @@ struct DeviceRecordMeta {
     hindex_b64: String,
     #[serde(default)]
     sk2_b64: String,
+    /// Phase A.4 hardening — most-recent successful sign-in, set by
+    /// `touch_last_used` from `challenge_handler`. Zero for records
+    /// enrolled before this field landed; `list_accounts` falls back to
+    /// `enrolled_at_ms` for "X ago" rendering when this is zero.
+    #[serde(default)]
+    last_used_at_ms: i64,
 }
 
 impl KeyStore for TpmKeyStore {
@@ -367,6 +401,8 @@ impl KeyStore for TpmKeyStore {
             keyset_b64: record.keyset_b64.clone(),
             hindex_b64: record.hindex_b64.clone(),
             sk2_b64: record.sk2_b64.clone(),
+            // Fresh enrollment counts as a "use".
+            last_used_at_ms: record.enrolled_at_ms,
         };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
         write_file(&self.meta_path(config_id, email), &meta_bytes)?;
@@ -457,17 +493,47 @@ impl KeyStore for TpmKeyStore {
             let Ok(meta): Result<DeviceRecordMeta, _> = serde_json::from_slice(&bytes) else {
                 continue;
             };
+            // Records enrolled before `last_used_at_ms` landed serialize
+            // as 0; surface `enrolled_at_ms` so the tray's "X ago" doesn't
+            // show "57 years ago" for legacy records.
+            let last_used = if meta.last_used_at_ms == 0 {
+                meta.enrolled_at_ms
+            } else {
+                meta.last_used_at_ms
+            };
             accounts.push(AccountSummary {
                 config_id: meta.config_id,
                 email: meta.email,
                 algorithm: meta.algorithm,
                 enrolled_at_ms: meta.enrolled_at_ms,
                 expires_at_ms: meta.expires_at_ms,
+                last_used_at_ms: last_used,
             });
         }
 
-        accounts.sort_by_key(|a| std::cmp::Reverse(a.enrolled_at_ms));
+        // Most-recently-used first so the row a user is most likely to
+        // click bubbles to the top of the picker.
+        accounts.sort_by_key(|a| std::cmp::Reverse(a.last_used_at_ms));
         Ok(accounts)
+    }
+
+    fn touch_last_used(&self, config_id: &str, email: &str, now_ms: i64) -> Result<(), StoreError> {
+        // Read-modify-write the .meta sidecar in place. No Hello, no
+        // wrap-key derivation — `last_used_at_ms` is non-secret picker
+        // metadata. If the sidecar is missing or unparseable, silently
+        // skip rather than fail the sign-in (the wrapped DeviceRecord is
+        // the source of truth; the .meta is best-effort UI state).
+        let path = self.meta_path(config_id, email);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Ok(());
+        };
+        let Ok(mut meta): Result<DeviceRecordMeta, _> = serde_json::from_slice(&bytes) else {
+            return Ok(());
+        };
+        meta.last_used_at_ms = now_ms;
+        let new_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
+        write_file(&path, &new_bytes)?;
+        Ok(())
     }
 }
 

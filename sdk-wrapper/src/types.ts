@@ -34,6 +34,13 @@ export interface AccountSummary {
   algorithm: string;
   enrolled_at_ms: number;
   expires_at_ms: number;
+  /**
+   * Phase A.4 hardening — Unix-millis at the most recent successful
+   * `challenge_handler` for this `(config_id, email)`. Powers the
+   * "X minutes ago" suffix in the tray picker. Zero-or-negative
+   * values mean "no usage data" — surface as "—" in UIs.
+   */
+  last_used_at_ms: number;
 }
 
 export interface ListAccountsResponse {

@@ -339,7 +339,7 @@ signature with `clockTolerance` once the SDK exposes the option.
 | Picker shows wrong/stale accounts | `storage.rs::TpmKeyStore::list_accounts` reads `*.meta` sidecars only; if those drift from `.dev` blobs, the picker can show entries that fail to load |
 | OTP fires every login despite "Remember this device" | The IDP doesn't trust the device because the agent's enrollment isn't byte-exact with the SDK's. See "Why crypto hooks are disabled" above. |
 | Demo shows `Token not yet valid` 502 | Clock skew vs IDP. `exchangeCodeTolerant` now bypasses strict verify. |
-| Tray menu misses an account | The menu is rebuilt only on enroll/forget. Restart the agent or trigger a forget+re-enroll if it ever drifts. |
+| Tray menu misses an account | The menu is rebuilt on every enroll, forget, and successful sign-in (the `device-enrolled` Tauri event is overloaded as a generic "tray needs to refresh" signal — see PR #12). Restart the agent or trigger a forget+re-enroll if it ever drifts. |
 
 ---
 

@@ -15,6 +15,7 @@ A Windows-only desktop daemon that **gates Hawcx authentication on Windows Hello
 - [Enrollment flow (first run)](#enrollment-flow-first-run)
 - [Three independent stores — what "forget" means](#three-independent-stores--what-forget-means)
 - [Security model at a glance](#security-model-at-a-glance)
+- [Demo experience](#demo-experience)
 - [Quick start](#quick-start)
 - [HTTP surface](#http-surface)
 - [Build & test](#build--test)
@@ -52,6 +53,7 @@ agent/                          Tauri 2 + Rust desktop daemon (tray-only)
       crypto.rs                 Ed25519 keygen + signing + base64url
       storage.rs                KeyStore trait + DPAPI/TPM impls + DeviceRecord
       tpm.rs                    KeyCredentialManager (Hello-bound AES wrap key)
+      tray_icon.rs              Tray-icon variants (default + TPM-unavailable badge)
       ncrypt/                   Win32 NCrypt FFI for TPM-resident P-256 UAK
         mod.rs                  NCryptBackend trait + RealBackend selection
         real.rs                 Microsoft Platform Crypto Provider impl
@@ -279,6 +281,28 @@ To actually force OTP again: revoke the device server-side via the Hawcx admin c
 
 ---
 
+## Demo experience
+
+The demo is shaped for a security evaluator, not a product walkthrough. Two artifacts make the threat model legible inside the page:
+
+**Three-preconditions panel** *(shipped — see [demo-app/server.js](demo-app/server.js))*
+
+Mirrors `SECURITY-ARCHITECTURE.md §1`'s central claim. Three live cards in the left brief column:
+
+```
+I    Windows user unlocked              READY   ← agent reachable on 127.0.0.1:4443
+II   Windows Hello passed               VERIFIED ← last presence Ns ago (60s TTL)
+III  TPM present, key non-extractable   BOUND   ← MS_PLATFORM_CRYPTO_PROVIDER · export_policy=0
+```
+
+Below the cards: a blockquote of the §1 claim verbatim ("Removing the laptop's disk doesn't help; running as a different Windows user doesn't help; phishing doesn't help."), then a §12 algorithm-constants strip — `profile · kdf · wrap · sig · kex · ksp · dfp · split` — pulled live from `/v1/health`. Refreshes on init, on the Re-check button, and after every successful sign-in.
+
+**"Try to break it" panel** *(planned — [docs/superpowers/plans/2026-05-04-try-to-break-it-panel.md](docs/superpowers/plans/2026-05-04-try-to-break-it-panel.md))*
+
+One button per `SECURITY-ARCHITECTURE.md §7` attacker scenario (`§7.1` cancel Hello / drop agent · `§7.2` open `.meta` sidecar / simulate UAK_LOST · `§7.3` Lock now · `§7.4` LAN-reach proof · `§7.5` different-Windows-user proof). Each row shows the expected wire-visible outcome and a `✓ / ✗` after the button is pressed. Gated behind `HAWCX_AGENT_DEBUG_PANEL=1` so production builds never expose the dev-only routes.
+
+---
+
 ## Quick start
 
 Pre-reqs: Windows 11 with Hello configured, TPM 2.0, Rust 1.95+, Node.js 20+, VS 2022 Build Tools (C++ workload + Win11 SDK).
@@ -314,7 +338,7 @@ All endpoints live on `https://127.0.0.1:4443`. CORS is pinned. `X-Config-Id` is
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`  | `/v1/health` | Liveness + capability advertisement (`tpm_available`, supported methods). |
+| `GET`  | `/v1/health` | Liveness + capability advertisement (`tpm_available`, supported methods, plus a `preconditions` block — `last_hello_age_seconds`, static `profile` constants per §12, and `tpm.{available, provider, export_policy, ready_to_sign}` — that drives the demo's three-preconditions panel). |
 | `POST` | `/v1/presence_check` | Fire Hello; return `verified` / `cancelled`. Used by `presence.gate()`. |
 | `GET`  | `/v1/list_accounts` | Picker rows (one entry per enrolled `(config_id, email)`). |
 | `POST` | `/v1/uak_create` | Create UAK for `(config_id, email)`. |
@@ -405,7 +429,9 @@ See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
 | Picker shows wrong/stale accounts | [agent/src-tauri/src/storage.rs](agent/src-tauri/src/storage.rs) — `TpmKeyStore::list_accounts` reads `*.meta` sidecars |
 | OTP fires every login despite enrollment | TPM didn't ship — health endpoint will report `tpm_available:false`. See [docs/Hawcx_v1_Windows_Agent_Profile.md](docs/Hawcx_v1_Windows_Agent_Profile.md). |
 | Demo `Token not yet valid` 502 | Clock skew. See `exchangeCodeTolerant` in [demo-app/server.js](demo-app/server.js). |
-| Tray menu missing an account | Menu rebuilds only on enroll/forget. Restart the agent. |
+| Tray menu missing an account | Menu rebuilds on every enroll / forget / successful sign-in. Restart the agent if it ever drifts. |
+| Tray icon has a red dot in the corner | The agent couldn't open the Microsoft Platform Crypto Provider at startup, so `ncrypt::is_available()` is false. Tooltip says `TPM unavailable`. New enrollments will return 502 TPM_REQUIRED. See `tray_icon::tpm_unavailable_icon`. |
+| Picker rows say "—" instead of "X ago" | Both `last_used_at_ms` and `enrolled_at_ms` are `<= 0`, or the system clock drifted backward so the cached past timestamp is "in the future." `format_relative_time` returns "—" rather than producing nonsense. Records enrolled before `last_used_at_ms` landed still render their `enrolled_at_ms` (storage.rs falls back), so the dash is unusual in practice. |
 | NCrypt operation failed | New telemetry tags every NCrypt failure with the underlying NTSTATUS — grep agent logs for `ncrypt_error`. |
 
 ---

@@ -20,6 +20,7 @@ mod state;
 mod storage;
 mod tls;
 mod tpm;
+mod tray_icon;
 mod wire;
 mod zka;
 mod zka_a4;
@@ -182,16 +183,39 @@ const FORGET_PREFIX: &str = "forget:";
 fn build_tray(app: &tauri::App, cfg: &config::Config, state: state::AppState) -> tauri::Result<()> {
     let menu = build_menu(app.app_handle(), &state)?;
 
+    // Tooltip mirrors the icon state in plain text — screen-readers and
+    // hover users get the same signal as the visual badge.
+    let tpm_status = if ncrypt::is_available() {
+        "TPM ready"
+    } else {
+        "TPM unavailable"
+    };
     let tooltip = format!(
-        "Hawcx Agent v{} (listening on 127.0.0.1:{})",
+        "Hawcx Agent v{} (127.0.0.1:{}) — {}",
         env!("CARGO_PKG_VERSION"),
-        cfg.agent_port
+        cfg.agent_port,
+        tpm_status,
     );
 
-    let icon = app
-        .default_window_icon()
-        .expect("bundle.icon must be set in tauri.conf.json so the tray has a default icon")
-        .clone();
+    // Pick the right icon based on TPM availability so the tray tells
+    // the user *something* before they even click. Failing to render
+    // the dynamic icon falls back to the bundle's default — never let
+    // a cosmetic issue block startup.
+    let icon = if ncrypt::is_available() {
+        tray_icon::default_icon().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to load default tray icon; falling back to bundle icon");
+            app.default_window_icon()
+                .expect("bundle.icon must be set in tauri.conf.json")
+                .clone()
+        })
+    } else {
+        tray_icon::tpm_unavailable_icon().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "Failed to render TPM-unavailable tray icon; falling back to bundle icon");
+            app.default_window_icon()
+                .expect("bundle.icon must be set in tauri.conf.json")
+                .clone()
+        })
+    };
 
     let state_for_events = state.clone();
     let _tray = TrayIconBuilder::with_id("hawcx-agent")
@@ -270,9 +294,14 @@ fn build_accounts_submenu(
                 None::<&str>,
             )?;
             builder = builder.item(&header).separator();
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
             for a in accounts {
                 let id = forget_id_for(&a.config_id, &a.email);
-                let label = format!("{} ({})", a.email, short_id(&a.config_id));
+                let last_used = format_relative_time(now_ms, a.last_used_at_ms);
+                let label = format!("{} ({}) — {}", a.email, short_id(&a.config_id), last_used,);
                 let item = MenuItem::with_id(app, id, label, true, None::<&str>)?;
                 builder = builder.item(&item);
             }
@@ -309,6 +338,46 @@ fn short_id(s: &str) -> String {
     } else {
         format!("{}…", &s[..8])
     }
+}
+
+/// Format a "X ago" suffix for a tray-picker row from a Unix-millis past
+/// timestamp. Returns "just now" inside the first minute, "Nm" / "Nh"
+/// for short windows, and an absolute date for anything older than a
+/// week. Returns "—" when `past_ms <= 0` (records that predate the
+/// timestamp field).
+fn format_relative_time(now_ms: i64, past_ms: i64) -> String {
+    if past_ms <= 0 || now_ms <= past_ms {
+        // Treat unknown / future timestamps as missing data rather than
+        // producing nonsense like "0m ago" or negative durations.
+        return "—".to_string();
+    }
+    let delta_secs = (now_ms - past_ms) / 1000;
+    if delta_secs < 60 {
+        return "just now".to_string();
+    }
+    let mins = delta_secs / 60;
+    if mins < 60 {
+        return format!("{mins}m ago");
+    }
+    let hours = mins / 60;
+    if hours < 24 {
+        return format!("{hours}h ago");
+    }
+    let days = hours / 24;
+    if days < 7 {
+        return format!("{days}d ago");
+    }
+    // Anything older than a week is just a calendar date — relative
+    // resolution past that point is more confusing than helpful.
+    let secs_unix = past_ms / 1000;
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs_unix)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
+    format!(
+        "{:04}-{:02}-{:02}",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day()
+    )
 }
 
 fn handle_menu_event(app: &AppHandle, state: &state::AppState, id: &str) {
@@ -460,4 +529,46 @@ fn open_path(app: &AppHandle, path: &std::path::Path) -> Result<(), String> {
     app.opener()
         .open_path(path.to_string_lossy().to_string(), None::<&str>)
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_time_handles_missing_or_future_timestamps() {
+        // Pre-field-existed records serialize last_used_at_ms = 0; the
+        // tray must render an explicit "—" rather than nonsense.
+        assert_eq!(format_relative_time(1_000_000, 0), "—");
+        // A clock that drifted backward (future past_ms) shouldn't yield
+        // "in the future" in the picker — surface as missing data.
+        assert_eq!(format_relative_time(1_000_000, 2_000_000), "—");
+    }
+
+    #[test]
+    fn relative_time_short_windows() {
+        // Pick a `now` well above the longest delta we test (a week) so
+        // the subtractions don't go negative — `format_relative_time`
+        // treats <=0 as "—" by design.
+        let now = 1_700_000_000_000i64;
+        assert_eq!(format_relative_time(now, now - 30_000), "just now");
+        assert_eq!(format_relative_time(now, now - 60_000), "1m ago");
+        assert_eq!(format_relative_time(now, now - 5 * 60_000), "5m ago");
+        assert_eq!(format_relative_time(now, now - 60 * 60_000), "1h ago");
+        assert_eq!(format_relative_time(now, now - 23 * 3_600_000), "23h ago");
+        assert_eq!(format_relative_time(now, now - 24 * 3_600_000), "1d ago");
+        assert_eq!(
+            format_relative_time(now, now - 6 * 24 * 3_600_000),
+            "6d ago"
+        );
+    }
+
+    #[test]
+    fn relative_time_falls_back_to_date_after_a_week() {
+        // 1700000000000 ms = 2023-11-14T22:13:20Z
+        let past = 1_700_000_000_000i64;
+        let now = past + 8 * 24 * 3_600_000;
+        let label = format_relative_time(now, past);
+        assert_eq!(label, "2023-11-14");
+    }
 }

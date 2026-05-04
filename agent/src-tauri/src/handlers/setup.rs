@@ -233,6 +233,33 @@ pub async fn challenge_handler(
             .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?
     };
 
+    // Bump last_used_at_ms in the picker sidecar and tell the tray to
+    // rebuild its Accounts submenu so "X ago" reflects this sign-in.
+    // Best-effort — never fail the sign-in over picker metadata.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if let Err(e) = state
+        .key_store
+        .touch_last_used(&req.config_id, &req.email, now_ms)
+    {
+        tracing::warn!(
+            error = %e,
+            email = %req.email,
+            config_id = %req.config_id,
+            "touch_last_used failed; tray picker timestamps may lag"
+        );
+    }
+    if let Some(handle) = state.app_handle.get() {
+        // The "device-enrolled" event name is now overloaded as a
+        // generic "tray needs to rebuild Accounts" signal; emit on
+        // every successful sign-in so timestamps refresh.
+        if let Err(e) = handle.emit("device-enrolled", ()) {
+            tracing::warn!(error = %e, "Failed to emit tray refresh after sign-in");
+        }
+    }
+
     Ok(Json(ChallengeResponse {
         signature: outcome.signature_b64,
         mapp: outcome.mapp_b64,

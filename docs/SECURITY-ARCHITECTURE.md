@@ -257,17 +257,21 @@ CA chain.
         └── {sha256(email|cfg)}.meta    # PLAINTEXT picker + replay-tuple
                                          # cache (config_id, email,
                                          #  algorithm, enrolled_at,
-                                         #  expires_at, keyset_b64,
-                                         #  hindex_b64, sk2_b64)
+                                         #  expires_at, last_used_at,
+                                         #  keyset_b64, hindex_b64,
+                                         #  sk2_b64)
                                          # No private-key bytes.
 ```
 
 The plaintext `.meta` sidecar serves two purposes:
 
 1. **Picker hydration without Hello.** Identifiers (`config_id`, `email`,
-   `algorithm`, `enrolled_at_ms`, `expires_at_ms`) drive the tray picker
-   on the first page load. None are secret — `email` lives in the user's
-   address book and `config_id` is a public Hawcx project identifier.
+   `algorithm`, `enrolled_at_ms`, `expires_at_ms`, `last_used_at_ms`)
+   drive the tray picker on the first page load. None are secret —
+   `email` lives in the user's address book and `config_id` is a public
+   Hawcx project identifier. `last_used_at_ms` is updated by
+   `KeyStore::touch_last_used` at every successful sign-in to power the
+   "X ago" suffix in the tray submenu.
 
 2. **Replay-tuple cache (Phase A.3.1+).** `keyset_b64`, `hindex_b64`, and
    `sk2_b64` are the IDP-replay tuple — the exact byte sequence the SDK
@@ -564,6 +568,7 @@ considered protocol-public vs session-secret.
 | `email` | identifying | User-typed; used as the picker label. |
 | `algorithm` | public | Currently always `"Ed25519"`. Picker telemetry. |
 | `enrolled_at_ms` / `expires_at_ms` | metadata | UI-only; expiry check happens server-side. |
+| `last_used_at_ms` | metadata | Wall-clock millis of the last successful sign-in. Bumped by `touch_last_used`. UI-only ("X ago" picker rendering). Reveals login activity but no key material. |
 | `keyset_b64` | protocol-public | AES-GCM(SK2, iv2, Pus ‖ combinedsalt ‖ d_server). Sent to IDP plaintext at every login. |
 | `hindex_b64` | protocol-public | SHA-256 transcript hash. Sent to IDP plaintext at every login. |
 | `sk2_b64` | protocol-public | HKDF-derived wrap key for `keyset`. Sent to IDP plaintext so IDP can decrypt `keyset`. |

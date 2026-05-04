@@ -264,6 +264,154 @@ app.get('/', (_req, res) => {
         font-variant-numeric: tabular-nums;
       }
       .telemetry .row.ok span:last-child { color: var(--tone-success-fg); }
+      .telemetry .row.warn span:last-child { color: var(--tone-warn-fg); }
+      .telemetry .row.danger span:last-child { color: var(--tone-danger-fg); }
+
+      /* === ATTESTATION: three-preconditions panel === */
+      /* Mirrors SECURITY-ARCHITECTURE.md §1's central security claim:
+         a signature requires (I) Windows user unlocked, (II) Hello passed,
+         (III) TPM present. Each card flips status independently and the
+         caption quotes §1 verbatim. */
+      .attest {
+        margin-top: 24px;
+        max-width: 44ch;
+        border: 1px solid var(--border-2);
+        border-radius: var(--r-lg);
+        padding: 18px 18px 16px;
+        background: linear-gradient(180deg, var(--bg-surface) 0%, var(--bg-chrome) 140%);
+        position: relative;
+      }
+      .attest::before {
+        content: "";
+        position: absolute;
+        top: 0; left: 18px; right: 18px;
+        height: 1px;
+        background: linear-gradient(90deg, transparent, var(--hawcx-blue), transparent);
+        opacity: 0.55;
+      }
+      .attest-head {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 12px;
+      }
+      .attest-kicker {
+        font-family: var(--font-body);
+        font-size: 10px;
+        font-weight: 600;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        color: var(--fg-3);
+      }
+      .attest-doc {
+        font-family: var(--font-mono);
+        font-size: 10px;
+        color: var(--fg-3);
+        white-space: nowrap;
+      }
+      .attest-doc a { color: inherit; text-decoration: none; border-bottom: 1px dotted var(--border-1); }
+      .attest-doc a:hover { color: var(--fg-2); }
+
+      .attest-cards { display: grid; gap: 10px; }
+      .attest-card {
+        display: grid;
+        grid-template-columns: 28px 1fr auto;
+        align-items: center;
+        gap: 14px;
+        padding: 10px 12px;
+        border: 1px solid var(--border-2);
+        border-radius: var(--r-md);
+        background: var(--bg-page);
+        transition: border-color 200ms ease, background 200ms ease;
+      }
+      .attest-card[data-state="ok"]   { border-color: color-mix(in srgb, var(--tone-success-fg) 35%, var(--border-2)); }
+      .attest-card[data-state="warn"] { border-color: color-mix(in srgb, var(--tone-warn-fg)    35%, var(--border-2)); }
+      .attest-card[data-state="bad"]  { border-color: color-mix(in srgb, var(--tone-danger-fg)  35%, var(--border-2)); }
+
+      .attest-mark {
+        font-family: var(--font-mark);
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        color: var(--hawcx-blue);
+        text-align: center;
+      }
+      .attest-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+      .attest-claim {
+        font-family: var(--font-body);
+        font-size: 12px;
+        font-weight: 500;
+        color: var(--fg-1);
+        line-height: 1.3;
+      }
+      .attest-detail {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--fg-3);
+        line-height: 1.4;
+        font-variant-numeric: tabular-nums;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .attest-pill {
+        font-family: var(--font-body);
+        font-size: 9.5px;
+        font-weight: 600;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        padding: 3px 8px;
+        border-radius: 999px;
+        border: 1px solid currentColor;
+        opacity: 0.95;
+      }
+      .attest-card[data-state="ok"]   .attest-pill { color: var(--tone-success-fg); }
+      .attest-card[data-state="warn"] .attest-pill { color: var(--tone-warn-fg); }
+      .attest-card[data-state="bad"]  .attest-pill { color: var(--tone-danger-fg); }
+      .attest-card[data-state="idle"] .attest-pill { color: var(--fg-3); }
+
+      .attest-quote {
+        margin: 14px 0 0;
+        padding-left: 12px;
+        border-left: 2px solid var(--hawcx-blue);
+        font-family: var(--font-display);
+        font-style: italic;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.45;
+        color: var(--fg-2);
+      }
+      .attest-quote-cite {
+        display: block;
+        margin-top: 6px;
+        font-family: var(--font-mono);
+        font-style: normal;
+        font-size: 10px;
+        color: var(--fg-3);
+      }
+
+      /* §12 algorithm-constants strip — single mono row of dot-separated chips */
+      .profile-strip {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border-2);
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px 10px;
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        color: var(--fg-3);
+      }
+      .profile-strip .chip { white-space: nowrap; }
+      .profile-strip .chip b {
+        color: var(--fg-2);
+        font-weight: 500;
+      }
+      .profile-strip .chip-sep {
+        color: var(--border-1);
+        user-select: none;
+      }
 
       /* === RIGHT COLUMN: hero login card === */
       .console {
@@ -1282,6 +1430,61 @@ The agent advertises GET https://127.0.0.1:4443/v1/health. If that returns
           <div class="row"><span>Biometric</span><span id="t-bio">WINDOWS HELLO</span></div>
           <div class="row"><span>State</span><span id="t-state">IDLE</span></div>
         </div>
+
+        <!-- ===== ATTESTATION: three-preconditions panel =====
+             Mirrors SECURITY-ARCHITECTURE.md §1's central claim. Each card
+             reflects one of the three preconditions a Hawcx-issued challenge
+             requires; together they're "ready_to_sign" on the wire. -->
+        <aside class="attest" aria-labelledby="attest-title">
+          <div class="attest-head">
+            <span class="attest-kicker" id="attest-title">Three preconditions</span>
+            <span class="attest-doc"><a href="https://github.com/hawcx" target="_blank" rel="noopener">SECURITY-ARCHITECTURE §1</a></span>
+          </div>
+          <div class="attest-cards" role="list">
+            <div class="attest-card" data-state="idle" data-cond="user" role="listitem">
+              <span class="attest-mark" aria-hidden="true">I</span>
+              <div class="attest-body">
+                <span class="attest-claim">Windows user unlocked</span>
+                <span class="attest-detail" id="attest-user-detail">Agent reachable on 127.0.0.1:4443</span>
+              </div>
+              <span class="attest-pill" id="attest-user-pill">PROBING</span>
+            </div>
+            <div class="attest-card" data-state="idle" data-cond="hello" role="listitem">
+              <span class="attest-mark" aria-hidden="true">II</span>
+              <div class="attest-body">
+                <span class="attest-claim">Windows Hello passed</span>
+                <span class="attest-detail" id="attest-hello-detail">Awaiting first prompt this session</span>
+              </div>
+              <span class="attest-pill" id="attest-hello-pill">WAITING</span>
+            </div>
+            <div class="attest-card" data-state="idle" data-cond="tpm" role="listitem">
+              <span class="attest-mark" aria-hidden="true">III</span>
+              <div class="attest-body">
+                <span class="attest-claim">TPM present, key non-extractable</span>
+                <span class="attest-detail" id="attest-tpm-detail">KSP / export policy unknown</span>
+              </div>
+              <span class="attest-pill" id="attest-tpm-pill">PROBING</span>
+            </div>
+          </div>
+
+          <blockquote class="attest-quote">
+            “Removing the laptop's disk doesn't help; running as a different
+            Windows user doesn't help; phishing doesn't help.”
+            <span class="attest-quote-cite">— SECURITY-ARCHITECTURE.md §1</span>
+          </blockquote>
+
+          <!-- §12 algorithm-constants strip — Hawcx_v1 profile attestation. -->
+          <div class="profile-strip" id="profile-strip" aria-label="Cryptographic profile">
+            <span class="chip">profile <b id="ps-profile">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">kdf <b id="ps-kdf">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">wrap <b id="ps-wrap">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">sig <b id="ps-sig">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">kex <b id="ps-kex">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">ksp <b id="ps-ksp">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">dfp <b id="ps-dfp">—</b></span><span class="chip-sep">·</span>
+            <span class="chip">split <b id="ps-split">—</b></span>
+          </div>
+        </aside>
 
         <details class="receipt" style="margin-top: 1.5rem;">
           <summary>Sharing this device?</summary>

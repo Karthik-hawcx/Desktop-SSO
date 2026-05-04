@@ -407,6 +407,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "derive_handler invokes biometric::verify_user_presence_for which needs Windows Hello hardware; CI runners don't have it. Run locally on a Hello-equipped box with `cargo test -- --ignored derive_matches_webcrypto_reference`."]
     async fn derive_matches_webcrypto_reference() {
         // Loads tests/fixtures/uak_derive_reference.json and asserts the
         // agent's derive_handler produces byte-identical sk0/sk2/ss_bits.
