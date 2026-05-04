@@ -167,13 +167,68 @@ fn main() {
         });
 }
 
+/// Path to the agent's text log under `%LOCALAPPDATA%\Hawcx\agent\logs\`.
+/// Returns `None` if the path can't be resolved (no `LOCALAPPDATA` env, etc.) —
+/// in that case the agent still runs, just without a file appender.
+///
+/// The file is single + non-rotating (`tracing_appender::rolling::never`).
+/// The tray's "Open log file" entry handles `None` by opening the
+/// nearest existing logs directory; if the file itself doesn't exist
+/// yet it surfaces a "no log yet" notification rather than mkdir'ing
+/// over the path.
+fn agent_log_path() -> Option<std::path::PathBuf> {
+    Some(
+        dirs::data_local_dir()?
+            .join("Hawcx")
+            .join("agent")
+            .join("logs")
+            .join("agent.log"),
+    )
+}
+
+/// Holds the non-blocking file-appender's worker guard for the lifetime
+/// of the process. Dropping the guard flushes pending writes and stops
+/// the worker; parking it in a static `OnceLock` keeps the appender
+/// alive until process exit.
+static LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
+    std::sync::OnceLock::new();
+
 fn init_tracing() {
     let level = std::env::var("HAWCX_AGENT_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
     let filter = EnvFilter::try_new(&level).unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(true)
-        .compact()
+
+    // Tee tracing to both stdout (developer terminal) and a single file
+    // under %LOCALAPPDATA%\Hawcx\agent\logs\agent.log (so the tray's
+    // "Open log file" entry has something to show). If the directory
+    // can't be created or the file can't be opened, log only to stdout
+    // — never block startup on a cosmetic logging path.
+    let file_layer = agent_log_path().and_then(|path| {
+        let parent = path.parent()?;
+        std::fs::create_dir_all(parent).ok()?;
+        // tracing-appender's `rolling::never` reuses one file forever
+        // (no daily/hourly rotation). Rotation is a follow-up if the
+        // file ever grows noisy.
+        let dir = parent.to_path_buf();
+        let filename = path.file_name()?.to_str()?.to_string();
+        let appender = tracing_appender::rolling::never(dir, filename);
+        let (writer, guard) = tracing_appender::non_blocking(appender);
+        let _ = LOG_GUARD.set(guard);
+        Some(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer)
+                .with_ansi(false)
+                .with_target(true)
+                .compact(),
+        )
+    });
+
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    let stdout_layer = tracing_subscriber::fmt::layer().with_target(true).compact();
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(stdout_layer)
+        .with(file_layer)
         .init();
 }
 
@@ -243,6 +298,14 @@ fn build_menu(app: &AppHandle, state: &state::AppState) -> tauri::Result<Menu<ta
     )?;
     let open_folder =
         MenuItem::with_id(app, "open-folder", "Open agent folder", true, None::<&str>)?;
+    let open_log = MenuItem::with_id(app, "open-log", "Open log file", true, None::<&str>)?;
+    let copy_diagnostics = MenuItem::with_id(
+        app,
+        "copy-diagnostics",
+        "Copy diagnostics to clipboard",
+        true,
+        None::<&str>,
+    )?;
     let show_status = MenuItem::with_id(app, "show-status", "Show status", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     MenuBuilder::new(app)
@@ -252,6 +315,8 @@ fn build_menu(app: &AppHandle, state: &state::AppState) -> tauri::Result<Menu<ta
         .separator()
         .item(&lock)
         .item(&open_folder)
+        .item(&open_log)
+        .item(&copy_diagnostics)
         .item(&show_status)
         .separator()
         .item(&quit)
@@ -406,6 +471,83 @@ fn handle_menu_event(app: &AppHandle, state: &state::AppState, id: &str) {
                 notify(app, "Hawcx Agent", &format!("Couldn't open folder: {e}"));
             }
         }
+        "open-log" => {
+            // Two failure modes here, both surfaced as a notification
+            // rather than silently falling back:
+            //
+            // - agent_log_path() returns None: the OS won't tell us where
+            //   LOCALAPPDATA lives. There's nothing else to do.
+            // - The file doesn't exist yet: `init_tracing` couldn't open
+            //   it, OR no `tracing` event has been written and flushed
+            //   yet. In either case, opening a non-existent path with
+            //   `open_path` (which auto-mkdirs) would create a *directory*
+            //   named `agent.log`, which is worse than the original
+            //   problem. Surface the absence honestly instead.
+            //
+            // The fallback uses `dirs::data_local_dir()` (matches
+            // `agent_log_path`'s base) — `dirs::config_dir()` returns
+            // %APPDATA% on Windows which is a different folder entirely
+            // and has no `logs/` subdirectory.
+            let Some(path) = agent_log_path() else {
+                let logs_dir = dirs::data_local_dir()
+                    .map(|p| p.join("Hawcx").join("agent").join("logs"))
+                    .unwrap_or_default();
+                info!(
+                    path = %logs_dir.display(),
+                    "agent_log_path None; opening logs directory instead"
+                );
+                if let Err(e) = open_path(app, &logs_dir) {
+                    error!(error = ?e, "Failed to open logs directory");
+                    notify(app, "Hawcx Agent", &format!("Couldn't open logs: {e}"));
+                }
+                return;
+            };
+            if !path.is_file() {
+                info!(path = %path.display(), "log file does not exist yet");
+                notify(
+                    app,
+                    "Hawcx Agent — No log yet",
+                    "The agent hasn't written any log entries yet. \
+                     Sign in once or restart the agent and try again.",
+                );
+                return;
+            }
+            info!(path = %path.display(), "Opening log file");
+            if let Err(e) = open_path(app, &path) {
+                error!(error = ?e, "Failed to open log file");
+                notify(app, "Hawcx Agent", &format!("Couldn't open log: {e}"));
+            }
+        }
+        "copy-diagnostics" => match build_diagnostics_bundle(state) {
+            Ok(bundle) => match copy_to_clipboard(&bundle) {
+                Ok(()) => {
+                    info!(bytes = bundle.len(), "Diagnostics copied to clipboard");
+                    notify(
+                        app,
+                        "Hawcx Agent — Diagnostics copied",
+                        "Paste into a support ticket or GitHub issue. \
+                             No emails or key bytes are included; \
+                             account identifiers are hashed.",
+                    );
+                }
+                Err(e) => {
+                    error!(error = %e, "Failed to copy diagnostics to clipboard");
+                    notify(
+                        app,
+                        "Hawcx Agent — Copy failed",
+                        &format!("Couldn't reach the clipboard: {e}"),
+                    );
+                }
+            },
+            Err(e) => {
+                error!(error = %e, "Failed to assemble diagnostics bundle");
+                notify(
+                    app,
+                    "Hawcx Agent — Diagnostics failed",
+                    &format!("Couldn't build the bundle: {e}"),
+                );
+            }
+        },
         "show-status" => {
             show_status(app, state);
         }
@@ -484,6 +626,179 @@ fn rebuild_tray_menu(app: &AppHandle, state: &state::AppState) {
             Err(e) => error!(error = ?e, "Failed to build new tray menu"),
         }
     }
+}
+
+/// Hashes an email + truncates to the first 12 hex chars, matching the
+/// `_hash` shorthand used elsewhere. 12 chars is enough to disambiguate
+/// records on a single machine without leaking the address.
+///
+/// Canonicalization MUST match `zka_a4::compute_uak_name`'s — both use
+/// `to_ascii_lowercase()` on the trimmed bytes, *not* `to_lowercase()`.
+/// `to_lowercase()` is locale-dependent (e.g. Turkish dotted-i) so a
+/// machine in a tr_TR locale would hash `İ@example.com` to a different
+/// digest in this function than the on-disk NCrypt key name uses, and
+/// an operator correlating `email_hash=` rows in a diagnostics paste
+/// against on-disk artifacts would get false negatives. ASCII-fold
+/// gives byte-stable hashing across locales.
+fn redact_email(email: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(email.trim().to_ascii_lowercase().as_bytes()).into();
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    hex[..12].to_string()
+}
+
+/// Assemble a redacted text bundle the user can paste into a support
+/// ticket. Includes agent build identity, env (TPM / Hello), per-record
+/// summary (hashed email, truncated config_id prefix, last-used relative
+/// time), and a bounded tail of the agent's log file. Phase per record
+/// (A.3.1 vs A.4) is *not* surfaced — that would require loading each
+/// `DeviceRecord` which fires Hello on TpmKeyStore. Excludes anything
+/// covered by spec §4.10 (private keys, decrypted material, signature
+/// bytes, full challenges); `tracing` is the source, so per-line
+/// discipline is already enforced upstream of this code.
+fn build_diagnostics_bundle(state: &state::AppState) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(4096);
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    let _ = writeln!(out, "Hawcx Desktop Agent — diagnostics");
+    let _ = writeln!(out, "==================================");
+    let _ = writeln!(out, "version: {}", env!("CARGO_PKG_VERSION"));
+    let _ = writeln!(
+        out,
+        "config_id (prefix): {}",
+        short_id(&state.config.config_id)
+    );
+    let _ = writeln!(out, "base_url: {}", state.config.base_url);
+    let _ = writeln!(out, "port: 127.0.0.1:{}", state.config.agent_port);
+    let _ = writeln!(
+        out,
+        "tpm_supported (KeyCredentialManager): {}",
+        tpm::is_supported_blocking().unwrap_or(false)
+    );
+    let _ = writeln!(
+        out,
+        "ncrypt_real_backend_installed: {}",
+        ncrypt::is_available()
+    );
+    // `last_presence_seconds` returns None when the most-recent Hello
+    // is older than the 60s presence-cache TTL — not just "never fired
+    // since startup." Phrase the absence accordingly so an operator
+    // reading the bundle doesn't conclude the user has skipped Hello
+    // entirely when in fact they signed in 90s ago.
+    match biometric::last_presence_seconds() {
+        Some(s) => {
+            let _ = writeln!(out, "last_hello_age_seconds: {s}");
+        }
+        None => {
+            let _ = writeln!(
+                out,
+                "last_hello_age_seconds: (no Hello within last 60s presence TTL)"
+            );
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Accounts");
+    let _ = writeln!(out, "--------");
+    match state.key_store.list_accounts() {
+        Ok(accounts) => {
+            let _ = writeln!(out, "accounts: {}", accounts.len());
+            // Group by phase via a record-shape proxy: A.4 records have
+            // their last_used populated post-PR-#12 and are sorted MRU
+            // first. We can't tell phase without loading each record
+            // (which fires Hello on TpmKeyStore) — emit a count summary
+            // and per-row hashes only.
+            for a in &accounts {
+                let _ = writeln!(
+                    out,
+                    "  email_hash={}  cfg={}  last_used={}",
+                    redact_email(&a.email),
+                    short_id(&a.config_id),
+                    format_relative_time(now_ms, a.last_used_at_ms),
+                );
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "list_accounts failed: {e}");
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Recent log lines (tail of agent.log)");
+    let _ = writeln!(out, "------------------------------------");
+    match read_log_tail(50) {
+        Ok(lines) if lines.is_empty() => {
+            let _ = writeln!(out, "(no log lines available — file empty or absent)");
+        }
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "(could not read log file: {e})");
+        }
+    }
+
+    Ok(out)
+}
+
+/// Read the last `n` lines from the agent's log file. Returns an empty
+/// vec when the file doesn't exist (e.g. logging path couldn't be
+/// resolved at startup).
+///
+/// Bounded by `READ_LOG_TAIL_MAX_BYTES`: the file appender uses
+/// `rolling::never` (no rotation), so on a long-running agent the file
+/// can grow past hundreds of megabytes. Reading the whole file just to
+/// pull the last N lines on every "Copy diagnostics" tray click is a
+/// non-trivial cost on the menu-event thread. Instead we open the file,
+/// seek to (len - 64 KiB), and scan forward — that's enough to cover
+/// 50 lines of structured tracing output (~200 bytes/line is typical)
+/// while keeping the read off the unbounded path.
+fn read_log_tail(n: usize) -> Result<Vec<String>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    /// 64 KiB window into the tail. At ~200 bytes per `tracing` line,
+    /// that comfortably covers the default 50-line bundle plus headroom
+    /// for long entries. Tunable here if `n` ever needs to grow.
+    const READ_LOG_TAIL_MAX_BYTES: u64 = 64 * 1024;
+
+    let Some(path) = agent_log_path() else {
+        return Ok(Vec::new());
+    };
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+
+    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let read_from = len.saturating_sub(READ_LOG_TAIL_MAX_BYTES);
+    file.seek(SeekFrom::Start(read_from))
+        .map_err(|e| e.to_string())?;
+    let mut bytes = Vec::with_capacity(READ_LOG_TAIL_MAX_BYTES.min(len) as usize);
+    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+
+    // If we started mid-line (i.e. didn't begin at byte 0), drop the
+    // first partial line so the bundle never opens with `…og message`.
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = if read_from == 0 {
+        text.lines().map(|s| s.to_string()).collect()
+    } else {
+        text.lines().skip(1).map(|s| s.to_string()).collect()
+    };
+    let start = lines.len().saturating_sub(n);
+    Ok(lines[start..].to_vec())
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    clipboard.set_text(text).map_err(|e| e.to_string())
 }
 
 fn show_status(app: &AppHandle, state: &state::AppState) {
@@ -570,5 +885,124 @@ mod tests {
         let now = past + 8 * 24 * 3_600_000;
         let label = format_relative_time(now, past);
         assert_eq!(label, "2023-11-14");
+    }
+
+    #[test]
+    fn diagnostics_bundle_redacts_emails_and_does_not_leak_secrets() {
+        use crate::storage::{AccountSummary, KeyStore};
+        use std::sync::Arc;
+
+        struct StubStore;
+        impl KeyStore for StubStore {
+            fn generate_and_store(
+                &self,
+                _: &str,
+            ) -> Result<ed25519_dalek::VerifyingKey, crate::storage::StoreError> {
+                unimplemented!()
+            }
+            fn load(
+                &self,
+                _: &str,
+            ) -> Result<ed25519_dalek::SigningKey, crate::storage::StoreError> {
+                unimplemented!()
+            }
+            fn exists(&self, _: &str) -> bool {
+                false
+            }
+            fn save_device_record(
+                &self,
+                _: &str,
+                _: &str,
+                _: &crate::zka::DeviceRecord,
+            ) -> Result<(), crate::storage::StoreError> {
+                unimplemented!()
+            }
+            fn load_device_record(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<crate::zka::DeviceRecord, crate::storage::StoreError> {
+                unimplemented!()
+            }
+            fn delete_device_record(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<(), crate::storage::StoreError> {
+                unimplemented!()
+            }
+            fn read_replay_tuple(&self, _: &str, _: &str) -> Option<(String, String, String)> {
+                None
+            }
+            fn list_accounts(&self) -> Result<Vec<AccountSummary>, crate::storage::StoreError> {
+                Ok(vec![
+                    AccountSummary {
+                        config_id: "cfg-A-12345678abcdef".into(),
+                        email: "alice@example.com".into(),
+                        algorithm: "Ed25519".into(),
+                        enrolled_at_ms: 1_700_000_000_000,
+                        expires_at_ms: 0,
+                        last_used_at_ms: 1_700_000_000_000,
+                    },
+                    AccountSummary {
+                        config_id: "cfg-A-12345678abcdef".into(),
+                        email: "bob@example.com".into(),
+                        algorithm: "Ed25519".into(),
+                        enrolled_at_ms: 1_700_000_000_000,
+                        expires_at_ms: 0,
+                        last_used_at_ms: 1_700_000_000_000,
+                    },
+                ])
+            }
+        }
+
+        let cfg = Arc::new(crate::config::Config {
+            base_url: url::Url::parse("https://example.test/").unwrap(),
+            config_id: "cfg-A-12345678abcdef".into(),
+            agent_port: 4443,
+        });
+        let mock = Arc::new(crate::idp_client::testing::MockIdpClient::ok("c", "d"));
+        let state = state::AppState {
+            config: cfg,
+            idp: mock,
+            key_store: Arc::new(StubStore),
+            app_handle: Arc::new(std::sync::OnceLock::new()),
+        };
+
+        let bundle = build_diagnostics_bundle(&state).expect("bundle builds");
+
+        // Emails MUST be hashed, not present verbatim.
+        assert!(
+            !bundle.contains("alice@example.com"),
+            "diagnostics bundle leaked alice's raw email:\n{bundle}"
+        );
+        assert!(
+            !bundle.contains("bob@example.com"),
+            "diagnostics bundle leaked bob's raw email:\n{bundle}"
+        );
+        // The hash representation should be present (sha-256 first 12 hex).
+        assert!(
+            bundle.contains("email_hash="),
+            "expected email_hash= rows in:\n{bundle}"
+        );
+        // config_id is truncated to first 8 chars + ellipsis; the full
+        // 20-char fixture string must not appear in the bundle.
+        assert!(
+            !bundle.contains("cfg-A-12345678abcdef"),
+            "diagnostics bundle leaked full config_id:\n{bundle}"
+        );
+        assert!(
+            bundle.contains("cfg-A-12"),
+            "expected truncated config_id prefix in:\n{bundle}"
+        );
+
+        // Account count is reported.
+        assert!(
+            bundle.contains("accounts: 2"),
+            "missing count in:\n{bundle}"
+        );
+
+        // Sanity: bundle includes the agent version.
+        assert!(bundle.contains(env!("CARGO_PKG_VERSION")));
     }
 }

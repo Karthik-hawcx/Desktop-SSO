@@ -9,6 +9,22 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 ## [Unreleased]
 
 ### Added
+- Tray gains two operator-facing menu entries — `Open log file` and `Copy diagnostics to clipboard` — to close the support-ticket loop without round-tripping through the dev box.
+  - `Open log file` opens `%LOCALAPPDATA%\Hawcx\agent\logs\agent.log` in the system's default text editor. The agent now tees `tracing` output to that file via `tracing-appender` (single non-rotating file; rotation is a follow-up if logs ever get noisy).
+  - `Copy diagnostics to clipboard` assembles a redacted text bundle (agent version, base URL, port, TPM availability, NCrypt backend status, Hello presence age, account count + per-row `email_hash` + truncated `config_id` + `last_used` age, and the last 50 log lines) and dumps it to the clipboard via `arboard`. Notification confirms what was and wasn't included. Paste-into-issue surface for ops without exposing emails or key material — emails are SHA-256-truncated to 12 hex chars; `config_id` is truncated to the first 8.
+- New `agent_log_path()` helper returning `Option<PathBuf>` so callers (the file appender, the tray entry, and the diagnostics builder) share one canonical location.
+- New unit test `diagnostics_bundle_redacts_emails_and_does_not_leak_secrets` in `main.rs` asserting the bundle never contains raw emails or full `config_id`s — the privacy invariant is now load-bearing for the tray's "Copy diagnostics" surface, so it's covered by a regression test.
+
+### Changed
+- `init_tracing` now layers a stdout subscriber and a file subscriber via `tracing_subscriber::registry`. Existing stdout output is unchanged; the new file appender is purely additive. The non-blocking file appender's `WorkerGuard` is parked in a static `OnceLock<WorkerGuard>` so writes survive process exit.
+
+---
+
+## Phase A.4 hardening — tray UX + preconditions panel — 2026-05-04
+
+PR #12 merge content (rolled out of `[Unreleased]` per the doc-discipline rule). Tray gets visual TPM-state, per-account last-used timestamps, and the demo gains a §1-aligned attestation panel.
+
+### Added
 - Tray icon now renders a red-dot badge variant when no TPM is available, so the user gets a state signal before clicking. New `tray_icon.rs` module embeds the base `tray-256.png` at compile time and composites the badge at startup via the `image` crate.
 - Tray submenu rows now show a "X ago" suffix per account, sourced from a new `last_used_at_ms` field on `DeviceRecordMeta` / `AccountSummary`. Bumped on every successful `challenge_handler` via the new `KeyStore::touch_last_used` method (TpmKeyStore rewrites the plaintext `.meta` sidecar; DpapiKeyStore is a no-op fallback). Records enrolled before this field landed render their `enrolled_at_ms` instead of "57 years ago".
 - `format_relative_time` helper in `main.rs` for the "just now / Nm / Nh / Nd / YYYY-MM-DD" rendering, with unit tests covering the cutoffs.
@@ -20,6 +36,16 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 - Tray tooltip now appends `TPM ready` or `TPM unavailable` so screen-readers and hover-only users get the same signal as the visual badge.
 - Tray Accounts submenu sort is now most-recently-USED first (was: most-recently-enrolled). The row a user is most likely to click bubbles to the top.
 - `challenge_handler` emits the existing `device-enrolled` Tauri event on every successful sign-in (overloaded as a generic "tray needs to refresh") so timestamps stay current.
+
+### Code-review fixes (post-PR-#12 self-review)
+- `tray_icon.rs::decode_base` and the `relative_time_short_windows` test reformatted per CI's stable rustfmt (local rustfmt accepted a different wrapping; CI was red on `cargo fmt --check` until reflowed).
+- `CLAUDE.md` "Where to look first" row updated: the menu is rebuilt on every enroll/forget AND every successful sign-in (`device-enrolled` is overloaded as a generic refresh signal — was: "only on enroll/forget").
+- `README.md` troubleshooting row corrected: legacy records DO get an "X ago" via the `enrolled_at_ms` fallback, so the dash is rare in practice. Reworded to describe the actual fallback.
+- `sdk-wrapper/src/types.ts::AccountSummary` interface declares `last_used_at_ms: number` so the consumer-side TS type matches the Rust wire format. Regenerated `sdk-wrapper/dist/types.d.ts`.
+- `handlers::uak::tests::derive_matches_webcrypto_reference` now `#[ignore]`'d on CI (calls `verify_user_presence_for` which needs Hello hardware GitHub Actions runners don't have). Run locally with `cargo test -- --ignored derive_matches_webcrypto_reference`.
+
+### Merged via
+- PR #12 (`1e96631`) — `chore/tray-ux-batch-1`
 
 ---
 

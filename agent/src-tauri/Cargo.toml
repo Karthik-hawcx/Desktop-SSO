@@ -97,6 +97,18 @@ version = "0.1"
 version = "0.3"
 features = ["env-filter", "fmt"]
 
+# File-appender for the tray's "Open log" entry. Single non-rotating
+# file under %LOCALAPPDATA%\Hawcx\agent\logs\agent.log; rotation is a
+# follow-up if logs ever get noisy.
+[dependencies.tracing-appender]
+version = "0.2"
+
+# Cross-platform clipboard. Used by the tray's "Copy diagnostics" entry
+# to dump a redacted bundle for support tickets.
+[dependencies.arboard]
+version = "3"
+default-features = false
+
 [dependencies.dirs]
 version = "5"
 

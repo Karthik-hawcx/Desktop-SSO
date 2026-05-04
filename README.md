@@ -432,6 +432,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
 | Tray menu missing an account | Menu rebuilds on every enroll / forget / successful sign-in. Restart the agent if it ever drifts. |
 | Tray icon has a red dot in the corner | The agent couldn't open the Microsoft Platform Crypto Provider at startup, so `ncrypt::is_available()` is false. Tooltip says `TPM unavailable`. New enrollments will return 502 TPM_REQUIRED. See `tray_icon::tpm_unavailable_icon`. |
 | Picker rows say "—" instead of "X ago" | Both `last_used_at_ms` and `enrolled_at_ms` are `<= 0`, or the system clock drifted backward so the cached past timestamp is "in the future." `format_relative_time` returns "—" rather than producing nonsense. Records enrolled before `last_used_at_ms` landed still render their `enrolled_at_ms` (storage.rs falls back), so the dash is unusual in practice. |
+| Need to file a support ticket | Tray → **Copy diagnostics to clipboard** assembles a redacted bundle (version, TPM status, account count + email hashes, last 50 log lines). Paste into the ticket. **Open log file** opens `%LOCALAPPDATA%\Hawcx\agent\logs\agent.log` directly. |
 | NCrypt operation failed | New telemetry tags every NCrypt failure with the underlying NTSTATUS — grep agent logs for `ncrypt_error`. |
 
 ---
