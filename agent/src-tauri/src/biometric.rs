@@ -43,6 +43,24 @@ pub fn clear_presence_cache() {
     }
 }
 
+/// Record that Hello fired through a non-`verify_user_presence` path —
+/// specifically, when `TpmKeyStore` triggers Hello implicitly during
+/// wrap-key derivation (`KeyCredentialManager::request_signature`). The
+/// keystore op succeeding implies Hello passed; we record `now()` so the
+/// 60s presence cache reflects it and `/v1/health` can surface
+/// `last_hello_age_seconds` correctly.
+///
+/// Caller should invoke this *after* the keystore op returns Ok and only
+/// when `KeyStore::is_hello_gated()` is true (i.e. Hello fired implicitly,
+/// not via the explicit `verify_user_presence_for` path which already
+/// records on success).
+pub fn note_presence_for(config_id: &str, email: &str) {
+    let key = cache_key(Some((config_id, email)));
+    if let Ok(mut g) = PRESENCE_CACHE.lock() {
+        g.insert(key, Instant::now());
+    }
+}
+
 /// Returns Some(seconds_since_last_hello) for the most-recent valid cache
 /// entry across any account, else None. Used by the tray "Show status"
 /// toast. (The toast is a glance-level summary, so a global "most recent"

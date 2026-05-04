@@ -41,6 +41,19 @@ export interface AccountSummary {
    * values mean "no usage data" — surface as "—" in UIs.
    */
   last_used_at_ms: number;
+  /**
+   * Phase A.4 — copy of the wrapped record's `tpm_key_handle_name`.
+   * Empty for A.3.1 records, non-empty for A.4 records. Lets a UI
+   * distinguish phase without firing Hello to load the encrypted
+   * blob. The string is the deterministic SHA-256 of
+   * `(config_id, email)` per `zka_a4::compute_uak_name`; non-secret
+   * per the SECURITY-ARCHITECTURE.md §11.5 audit.
+   *
+   * Note: records enrolled before this field landed in the .meta
+   * sidecar may show empty here even though they're A.4 records on
+   * disk — see the dashboard's phase-pill backfill comment.
+   */
+  tpm_key_handle_name: string;
 }
 
 export interface ListAccountsResponse {

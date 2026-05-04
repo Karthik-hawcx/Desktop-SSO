@@ -235,7 +235,8 @@ pub async fn derive_handler(
 
     // TpmKeyStore::load_device_record fires Hello cryptographically. For
     // DPAPI fallback (non-TPM machines) run an explicit presence gate.
-    if !state.key_store.is_hello_gated() {
+    let hello_was_implicit = state.key_store.is_hello_gated();
+    if !hello_was_implicit {
         let reason = format!("Sign in to Hawcx as {}", req.email);
         biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
             .await
@@ -246,6 +247,13 @@ pub async fn derive_handler(
         .key_store
         .load_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("uak load failed: {e}")))?;
+
+    // Record load succeeded ⇒ if TpmKeyStore was in use, Hello fired during
+    // wrap-key derivation. Update the presence cache so /v1/health reflects
+    // it; see biometric::note_presence_for for the rationale.
+    if hello_was_implicit {
+        biometric::note_presence_for(&req.config_id, &req.email);
+    }
 
     let (sk0, sk2, ss_bits) = derive_sk0_sk2(&record.uak_secret, &peer_public, &salt0, &salt1)
         .map_err(|e| AgentError::Internal(format!("derive failed: {e}")))?;
@@ -340,6 +348,7 @@ mod tests {
             base_url: url::Url::parse("https://test.example/").unwrap(),
             config_id: "test-config-id".into(),
             agent_port: 4443,
+            dashboard_enabled: false,
         });
         (
             AppState {

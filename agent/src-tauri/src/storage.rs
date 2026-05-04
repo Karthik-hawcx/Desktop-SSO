@@ -59,6 +59,17 @@ pub struct AccountSummary {
     /// "X minutes ago" suffix in the tray picker.
     /// Zero for records enrolled before this field landed.
     pub last_used_at_ms: i64,
+    /// Phase A.4 — copy of the wrapped record's `tpm_key_handle_name`.
+    /// Empty for A.3.1 records, non-empty for A.4 records. Lets a UI
+    /// distinguish phase without firing Hello to load the encrypted
+    /// blob. The string is the deterministic SHA-256 of
+    /// `(config_id, email)` per `zka_a4::compute_uak_name`; non-secret
+    /// per the SECURITY-ARCHITECTURE.md §11.5 audit (already enumerable
+    /// via `NCryptEnumKeys` for any process running as the same Windows
+    /// user). Surfaced for the dashboard's Accounts tab; tray picker
+    /// doesn't render it today.
+    #[serde(default)]
+    pub tpm_key_handle_name: String,
 }
 
 pub trait KeyStore: Send + Sync {
@@ -111,12 +122,20 @@ pub trait KeyStore: Send + Sync {
     /// picker can render "X minutes ago" per row. Cheap by design: must
     /// not fire Hello (it runs after the Hello-gated wrap-key load) and
     /// must not require decrypting the encrypted DeviceRecord.
+    ///
+    /// `tpm_key_handle_name` (added post-PR-#15) lets the caller
+    /// opportunistically backfill the .meta sidecar field for records
+    /// enrolled before the field landed — see the dashboard phase-pill
+    /// comment in TpmKeyStore::touch_last_used. Pass `None` when the
+    /// caller doesn't have the value handy.
+    ///
     /// Default impl is a no-op for stores without an unwrapped sidecar.
     fn touch_last_used(
         &self,
         _config_id: &str,
         _email: &str,
         _now_ms: i64,
+        _tpm_key_handle_name: Option<&str>,
     ) -> Result<(), StoreError> {
         Ok(())
     }
@@ -282,12 +301,13 @@ impl KeyStore for DpapiKeyStore {
             // enrolled_at_ms — the picker still gets a "X ago" string,
             // it just won't reflect post-enrollment usage.
             accounts.push(AccountSummary {
-                config_id: record.config_id,
-                email: record.email,
-                algorithm: record.algorithm_type,
+                config_id: record.config_id.clone(),
+                email: record.email.clone(),
+                algorithm: record.algorithm_type.clone(),
                 enrolled_at_ms: record.enrolled_at_ms,
                 expires_at_ms: record.expires_at_ms,
                 last_used_at_ms: record.enrolled_at_ms,
+                tpm_key_handle_name: record.tpm_key_handle_name.clone(),
             });
         }
 
@@ -360,6 +380,13 @@ struct DeviceRecordMeta {
     /// `enrolled_at_ms` for "X ago" rendering when this is zero.
     #[serde(default)]
     last_used_at_ms: i64,
+    /// Phase A.4 — copy of the wrapped record's `tpm_key_handle_name`.
+    /// Empty for A.3.1 records, non-empty for A.4 records. Lets
+    /// `list_accounts` answer "is this an A.4 record?" without loading
+    /// the encrypted blob (which fires Hello on TpmKeyStore). Non-secret
+    /// per §11.5 audit. Empty for pre-this-field records.
+    #[serde(default)]
+    tpm_key_handle_name: String,
 }
 
 impl KeyStore for TpmKeyStore {
@@ -403,6 +430,7 @@ impl KeyStore for TpmKeyStore {
             sk2_b64: record.sk2_b64.clone(),
             // Fresh enrollment counts as a "use".
             last_used_at_ms: record.enrolled_at_ms,
+            tpm_key_handle_name: record.tpm_key_handle_name.clone(),
         };
         let meta_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
         write_file(&self.meta_path(config_id, email), &meta_bytes)?;
@@ -508,6 +536,7 @@ impl KeyStore for TpmKeyStore {
                 enrolled_at_ms: meta.enrolled_at_ms,
                 expires_at_ms: meta.expires_at_ms,
                 last_used_at_ms: last_used,
+                tpm_key_handle_name: meta.tpm_key_handle_name,
             });
         }
 
@@ -517,12 +546,27 @@ impl KeyStore for TpmKeyStore {
         Ok(accounts)
     }
 
-    fn touch_last_used(&self, config_id: &str, email: &str, now_ms: i64) -> Result<(), StoreError> {
+    fn touch_last_used(
+        &self,
+        config_id: &str,
+        email: &str,
+        now_ms: i64,
+        tpm_key_handle_name: Option<&str>,
+    ) -> Result<(), StoreError> {
         // Read-modify-write the .meta sidecar in place. No Hello, no
         // wrap-key derivation — `last_used_at_ms` is non-secret picker
         // metadata. If the sidecar is missing or unparseable, silently
         // skip rather than fail the sign-in (the wrapped DeviceRecord is
         // the source of truth; the .meta is best-effort UI state).
+        //
+        // Also opportunistically backfills `tpm_key_handle_name` for
+        // records enrolled before that field was added to the sidecar
+        // (the field defaults to empty under #[serde(default)] for
+        // legacy records). The challenge handler passes the field's
+        // current value from the wrapped record; if the sidecar's copy
+        // is empty and the wrapped value isn't, we copy it in. Without
+        // this backfill, the dashboard's phase pill mis-renders
+        // pre-PR-15 A.4 records as A.3.1.
         let path = self.meta_path(config_id, email);
         let Ok(bytes) = std::fs::read(&path) else {
             return Ok(());
@@ -531,6 +575,11 @@ impl KeyStore for TpmKeyStore {
             return Ok(());
         };
         meta.last_used_at_ms = now_ms;
+        if let Some(name) = tpm_key_handle_name {
+            if meta.tpm_key_handle_name.is_empty() && !name.is_empty() {
+                meta.tpm_key_handle_name = name.to_string();
+            }
+        }
         let new_bytes = serde_json::to_vec(&meta).map_err(|e| StoreError::Serde(e.to_string()))?;
         write_file(&path, &new_bytes)?;
         Ok(())

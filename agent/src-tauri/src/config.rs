@@ -25,6 +25,11 @@ pub struct Config {
     #[allow(dead_code)]
     pub config_id: String,
     pub agent_port: u16,
+    /// Dark-merge toggle for the Hello-gated dashboard window (PR-1).
+    /// Read from `HAWCX_AGENT_DASHBOARD_ENABLED`; truthy values
+    /// (`1`, `true`, `yes`, case-insensitive) enable. Default off.
+    /// PR-2 flips the default to on; PR-3 retires the flag.
+    pub dashboard_enabled: bool,
 }
 
 impl Config {
@@ -53,10 +58,15 @@ impl Config {
                 reason: e.to_string(),
             })?;
 
+        let dashboard_enabled = env::var("HAWCX_AGENT_DASHBOARD_ENABLED")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Ok(Self {
             base_url,
             config_id,
             agent_port,
+            dashboard_enabled,
         })
     }
 }

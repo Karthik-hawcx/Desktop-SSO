@@ -80,7 +80,8 @@ pub async fn setup_handler(
     // would otherwise fire, so we gate explicitly here. The 60s presence
     // cache means the immediately-following challenge_handler call doesn't
     // double-prompt on the same (config_id, email).
-    if !state.key_store.is_hello_gated() {
+    let hello_was_implicit = state.key_store.is_hello_gated();
+    if !hello_was_implicit {
         let reason = format!("Enroll this device with Hawcx for {}", req.email);
         biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
             .await
@@ -100,6 +101,14 @@ pub async fn setup_handler(
         .key_store
         .save_device_record(&req.config_id, &req.email, &outcome.record)
         .map_err(|e| AgentError::Internal(format!("uak persist failed: {e}")))?;
+
+    // The keystore op has now succeeded. If Hello fired implicitly inside
+    // it (TpmKeyStore path), record that in the presence cache so the
+    // /v1/health endpoint surfaces `last_hello_age_seconds` correctly.
+    // Spec §4.10 — the cache holds an Instant only, no key material.
+    if hello_was_implicit {
+        biometric::note_presence_for(&req.config_id, &req.email);
+    }
 
     if let Some(handle) = state.app_handle.get() {
         if let Err(e) = handle.emit("device-enrolled", ()) {
@@ -125,7 +134,8 @@ pub async fn challenge_handler(
     }
 
     // Hello gate (DPAPI fallback path; TpmKeyStore fires Hello during load).
-    if !state.key_store.is_hello_gated() {
+    let hello_was_implicit = state.key_store.is_hello_gated();
+    if !hello_was_implicit {
         let reason = format!("Sign in to Hawcx as {}", req.email);
         biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
             .await
@@ -136,6 +146,13 @@ pub async fn challenge_handler(
         .key_store
         .load_device_record(&req.config_id, &req.email)
         .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
+
+    // Record load succeeded ⇒ if TpmKeyStore was in use, Hello fired during
+    // wrap-key derivation. Update the presence cache so /v1/health reflects
+    // it; see biometric::note_presence_for for the rationale.
+    if hello_was_implicit {
+        biometric::note_presence_for(&req.config_id, &req.email);
+    }
 
     // Dispatch on record shape. A.4 records (the only kind newly created
     // post-PR-3) carry `tpm_key_handle_name`. Pre-PR-3 A.3.1 records on
@@ -240,9 +257,15 @@ pub async fn challenge_handler(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    // Pass the loaded record's tpm_key_handle_name so TpmKeyStore can
+    // backfill it into the plaintext .meta sidecar for records enrolled
+    // before that field was added. Without this, the dashboard's phase
+    // pill mis-renders pre-PR-15 A.4 records as A.3.1.
+    let backfill =
+        (!record.tpm_key_handle_name.is_empty()).then_some(record.tpm_key_handle_name.as_str());
     if let Err(e) = state
         .key_store
-        .touch_last_used(&req.config_id, &req.email, now_ms)
+        .touch_last_used(&req.config_id, &req.email, now_ms, backfill)
     {
         tracing::warn!(
             error = %e,
@@ -324,6 +347,7 @@ mod tests {
             base_url: url::Url::parse("https://test.example/").unwrap(),
             config_id: "test-config-id".into(),
             agent_port: 4443,
+            dashboard_enabled: false,
         });
         (
             AppState {

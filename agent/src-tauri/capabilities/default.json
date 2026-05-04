@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability — applies to every window. Pre-dashboard the agent had no main window, so this manifest exists only to give Tauri 2 something to attach. The dashboard window inherits these permissions plus the dashboard-specific manifest.",
+  "windows": ["main", "dashboard"],
+  "permissions": [
+    "core:default"
+  ]
+}

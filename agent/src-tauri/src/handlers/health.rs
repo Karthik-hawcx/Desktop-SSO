@@ -11,6 +11,11 @@ use crate::state::AppState;
 pub struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    /// Loopback bind, e.g. `127.0.0.1:4443`. Reflects the active
+    /// `HAWCX_AGENT_PORT` so the dashboard's Status tab top-bar shows
+    /// the real port instead of a hardcoded literal. Always
+    /// `127.0.0.1:<port>` — the agent only ever binds loopback.
+    bind: String,
     supported_methods: Vec<&'static str>,
     /// Phase A.4 — true when this host has a usable TPM 2.0 + Microsoft
     /// Platform Crypto Provider (i.e. `RealBackend::new()` succeeded at
@@ -72,14 +77,18 @@ pub struct Tpm {
     ready_to_sign: bool,
 }
 
-pub async fn handler(State(_): State<AppState>) -> Json<HealthResponse> {
+/// Construct the agent's health response. Shared by the HTTP handler
+/// (`GET /v1/health`) and the dashboard IPC command
+/// (`dashboard_health`). Pure read; no I/O beyond presence-cache lookup.
+pub fn build_response(state: &AppState) -> HealthResponse {
     let tpm_available = crate::ncrypt::is_available();
     let last_hello_age_seconds = crate::biometric::last_presence_seconds();
     let ready_to_sign = tpm_available && last_hello_age_seconds.is_some();
 
-    Json(HealthResponse {
+    HealthResponse {
         status: "ready",
         version: env!("CARGO_PKG_VERSION"),
+        bind: format!("127.0.0.1:{}", state.config.agent_port),
         supported_methods: vec![
             "presence_check",
             "authenticate",
@@ -111,5 +120,9 @@ pub async fn handler(State(_): State<AppState>) -> Json<HealthResponse> {
                 ready_to_sign,
             },
         },
-    })
+    }
+}
+
+pub async fn handler(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(build_response(&state))
 }

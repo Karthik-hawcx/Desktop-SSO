@@ -1,0 +1,19 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dashboard",
+  "description": "Hello-gated dashboard window — IPC commands and Tauri runtime APIs scoped to label 'dashboard'. The capability ACL is the first layer of the spec §5 two-layer auth model; per-call window.label() guards inside each command are the second.",
+  "windows": ["dashboard"],
+  "permissions": [
+    "core:default",
+    "core:window:default",
+    "core:window:allow-hide",
+    "core:window:allow-show",
+    "core:window:allow-set-focus",
+    "core:window:allow-close",
+    "core:webview:default",
+    "core:event:default",
+    "shell:allow-open",
+    "opener:allow-open-path",
+    "opener:allow-open-url"
+  ]
+}

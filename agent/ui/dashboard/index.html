@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Hawcx Agent — Dashboard</title>
+    <link rel="stylesheet" href="dashboard.css" />
+  </head>
+  <body>
+    <header class="topbar" role="banner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">⬢</span>
+        <span class="brand-name">HAWCX</span>
+        <span class="brand-tag">AGENT · DASHBOARD</span>
+      </div>
+      <div class="topbar-meta" aria-live="polite">
+        <span id="topbar-version">v—</span>
+        <span class="dot" aria-hidden="true">·</span>
+        <span id="topbar-bind">—</span>
+        <span class="dot" aria-hidden="true">·</span>
+        <span id="topbar-tpm" class="pill">TPM —</span>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist" aria-label="Dashboard tabs">
+      <button role="tab" id="tab-status" aria-selected="true" aria-controls="panel-status" data-target="status">
+        <span class="num">01</span> Status
+      </button>
+      <button role="tab" id="tab-accounts" aria-selected="false" aria-controls="panel-accounts" data-target="accounts">
+        <span class="num">02</span> Accounts
+      </button>
+      <button role="tab" id="tab-logs" aria-selected="false" aria-controls="panel-logs" data-target="logs">
+        <span class="num">03</span> Logs
+      </button>
+      <button role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics" data-target="diagnostics">
+        <span class="num">04</span> Diagnostics
+      </button>
+    </nav>
+
+    <main class="panels">
+      <!-- ============== STATUS ============== -->
+      <section id="panel-status" role="tabpanel" aria-labelledby="tab-status" data-tab="status" class="active">
+        <div id="tpm-banner" class="banner banner-warn" hidden>
+          <strong>TPM unavailable.</strong>
+          New enrollments will fail with <code>502 TPM_REQUIRED</code>.
+          Existing A.3.1 records continue to work at challenge time.
+        </div>
+
+        <div class="cards" role="list">
+          <article class="card precondition" role="listitem">
+            <header><span class="num">I</span> Windows user unlocked</header>
+            <p class="status" id="precond-i">READY</p>
+            <p class="explain">Agent reachable on its loopback port — proves the OS-user session is active.</p>
+          </article>
+          <article class="card precondition" role="listitem">
+            <header><span class="num">II</span> Hello passed</header>
+            <p class="status" id="precond-ii">—</p>
+            <p class="explain"><span id="precond-ii-detail">awaiting first reading…</span></p>
+          </article>
+          <article class="card precondition" role="listitem">
+            <header><span class="num">III</span> TPM key non-extractable</header>
+            <p class="status" id="precond-iii">—</p>
+            <p class="explain"><span id="precond-iii-detail">awaiting first reading…</span></p>
+          </article>
+        </div>
+
+        <blockquote class="claim">
+          “A signing operation against a Hawcx-issued challenge is impossible without
+          (a) the original Windows user account being unlocked, (b) the enrolled human
+          passing Windows Hello, and (c) the TPM physically present on this machine.
+          Removing the laptop's disk doesn't help; running as a different Windows user
+          doesn't help; phishing doesn't help.”
+          <cite>— SECURITY-ARCHITECTURE.md §1</cite>
+        </blockquote>
+
+        <ul class="constants" id="constants-strip" aria-label="Algorithm constants">
+          <li><span class="key">profile</span><span class="val" id="c-profile">—</span></li>
+          <li><span class="key">kdf</span><span class="val" id="c-kdf">—</span></li>
+          <li><span class="key">wrap</span><span class="val" id="c-wrap">—</span></li>
+          <li><span class="key">sig</span><span class="val" id="c-sig">—</span></li>
+          <li><span class="key">kex</span><span class="val" id="c-kex">—</span></li>
+          <li><span class="key">dfp</span><span class="val" id="c-dfp">—</span></li>
+          <li><span class="key">split</span><span class="val" id="c-split">—</span></li>
+        </ul>
+
+        <h3 class="section-title">Recent events</h3>
+        <pre id="status-events" class="log-pane mini" aria-live="polite" aria-atomic="false">loading…</pre>
+      </section>
+
+      <!-- ============== ACCOUNTS ============== -->
+      <section id="panel-accounts" role="tabpanel" aria-labelledby="tab-accounts" data-tab="accounts">
+        <div class="toolbar">
+          <input id="accounts-search" type="search" placeholder="Filter by email…" aria-label="Filter accounts by email" />
+          <span id="accounts-count" class="muted">— accounts</span>
+        </div>
+        <table class="accounts-table" aria-label="Enrolled Hawcx accounts">
+          <thead>
+            <tr>
+              <th scope="col">Email</th>
+              <th scope="col">Tenant</th>
+              <th scope="col">Phase</th>
+              <th scope="col">Last used</th>
+              <th scope="col">Enrolled</th>
+              <th scope="col" class="actions-col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="accounts-tbody">
+            <tr><td colspan="6" class="muted center">loading…</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- ============== LOGS ============== -->
+      <section id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" data-tab="logs">
+        <div class="toolbar">
+          <input id="logs-search" type="search" placeholder="Filter…" aria-label="Filter log lines" />
+          <span class="muted">level:</span>
+          <label><input type="checkbox" data-level="ERROR" checked /> ERROR</label>
+          <label><input type="checkbox" data-level="WARN" checked /> WARN</label>
+          <label><input type="checkbox" data-level="INFO" checked /> INFO</label>
+          <label><input type="checkbox" data-level="DEBUG" /> DEBUG</label>
+          <label><input type="checkbox" data-level="TRACE" /> TRACE</label>
+          <button type="button" id="logs-reveal" class="ghost">Reveal in Explorer</button>
+        </div>
+        <pre id="logs-pane" class="log-pane" aria-live="polite" aria-atomic="false">loading…</pre>
+      </section>
+
+      <!-- ============== DIAGNOSTICS + TRY-TO-BREAK-IT ============== -->
+      <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" data-tab="diagnostics">
+        <h3 class="section-title">Diagnostics bundle</h3>
+        <p class="muted">
+          Redacted ops bundle, paste-ready for support tickets. Emails are SHA-256-hashed
+          (12 hex chars); config_id is truncated to first 8 chars. No private keys or
+          signature bytes are included.
+        </p>
+        <div class="toolbar">
+          <button type="button" id="diag-rebuild">Rebuild</button>
+          <button type="button" id="diag-copy" class="primary">Copy to clipboard</button>
+        </div>
+        <pre id="diag-bundle" class="log-pane" aria-live="polite">loading…</pre>
+
+        <h3 class="section-title">Try to break it</h3>
+        <p class="muted">
+          Each row maps to a SECURITY-ARCHITECTURE.md §7 attacker scenario. Click the
+          probe to see the live result; the expected outcome is the row's whole point.
+        </p>
+        <table class="probes" aria-label="Attacker-scenario probes">
+          <thead>
+            <tr>
+              <th scope="col">§</th>
+              <th scope="col">Scenario</th>
+              <th scope="col">Expected</th>
+              <th scope="col">Probe</th>
+              <th scope="col">Result</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr data-probe="lan-reach">
+              <td>§7.4</td>
+              <td>LAN attacker reaches the agent</td>
+              <td>Loopback bind only — non-loopback sources rejected by the OS network stack</td>
+              <td><button type="button" data-action="probe-lan-reach">Show bind</button></td>
+              <td class="probe-result muted">—</td>
+            </tr>
+            <tr data-probe="meta-sidecar">
+              <td>§7.2</td>
+              <td>Read .meta sidecar from disk</td>
+              <td>Plaintext, picker-only fields. Protocol-public; no key bytes.</td>
+              <td><button type="button" data-action="probe-meta-sidecar" disabled>Pick an account first</button></td>
+              <td class="probe-result muted">—</td>
+            </tr>
+            <tr data-probe="lock-now">
+              <td>§7.3</td>
+              <td>Walk-away while logged in</td>
+              <td>Lock now → next dashboard interaction needs fresh Hello.</td>
+              <td><button type="button" data-action="lock-now">Lock now</button></td>
+              <td class="probe-result muted">—</td>
+            </tr>
+            <tr data-probe="diff-user" data-narrate>
+              <td>§7.5</td>
+              <td>Different Windows user</td>
+              <td>Per-Windows-user DPAPI + Hello scoping → other accounts can't read this user's records.</td>
+              <td><button type="button" disabled>Narrated only</button></td>
+              <td class="probe-result muted">CLAUDE.md “Multi-user biometric isolation” covers it.</td>
+            </tr>
+          </tbody>
+        </table>
+      </section>
+    </main>
+
+    <script type="module" src="dashboard.js"></script>
+  </body>
+</html>

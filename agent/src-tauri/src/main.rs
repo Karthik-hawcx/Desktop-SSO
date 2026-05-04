@@ -11,6 +11,7 @@
 mod biometric;
 mod config;
 mod crypto;
+mod dashboard;
 mod error;
 mod handlers;
 mod idp_client;
@@ -136,6 +137,20 @@ fn main() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state.clone())
+        .invoke_handler(tauri::generate_handler![
+            dashboard::dashboard_health,
+            dashboard::dashboard_list_accounts,
+            dashboard::dashboard_log_tail,
+            dashboard::dashboard_log_dir,
+            dashboard::dashboard_diagnostics_bundle,
+            dashboard::dashboard_copy_to_clipboard,
+            dashboard::dashboard_open_path,
+            dashboard::dashboard_forget_account,
+            dashboard::dashboard_lock_now,
+            dashboard::dashboard_lock_and_hide,
+            dashboard::dashboard_probe_lan_reach,
+            dashboard::dashboard_probe_meta_sidecar,
+        ])
         .setup(move |app| {
             // Stash the app handle so axum handlers can fire Tauri events
             // (e.g. `device-enrolled` to rebuild the tray's Accounts list).
@@ -176,7 +191,7 @@ fn main() {
 /// nearest existing logs directory; if the file itself doesn't exist
 /// yet it surfaces a "no log yet" notification rather than mkdir'ing
 /// over the path.
-fn agent_log_path() -> Option<std::path::PathBuf> {
+pub(crate) fn agent_log_path() -> Option<std::path::PathBuf> {
     Some(
         dirs::data_local_dir()?
             .join("Hawcx")
@@ -236,7 +251,7 @@ fn init_tracing() {
 const FORGET_PREFIX: &str = "forget:";
 
 fn build_tray(app: &tauri::App, cfg: &config::Config, state: state::AppState) -> tauri::Result<()> {
-    let menu = build_menu(app.app_handle(), &state)?;
+    let menu = build_menu(app.app_handle(), &state, cfg)?;
 
     // Tooltip mirrors the icon state in plain text — screen-readers and
     // hover users get the same signal as the visual badge.
@@ -285,7 +300,11 @@ fn build_tray(app: &tauri::App, cfg: &config::Config, state: state::AppState) ->
     Ok(())
 }
 
-fn build_menu(app: &AppHandle, state: &state::AppState) -> tauri::Result<Menu<tauri::Wry>> {
+fn build_menu(
+    app: &AppHandle,
+    state: &state::AppState,
+    cfg: &config::Config,
+) -> tauri::Result<Menu<tauri::Wry>> {
     let status_label =
         MenuItem::with_id(app, "status", "Hawcx Agent: Running", false, None::<&str>)?;
     let accounts_submenu = build_accounts_submenu(app, state)?;
@@ -308,11 +327,28 @@ fn build_menu(app: &AppHandle, state: &state::AppState) -> tauri::Result<Menu<ta
     )?;
     let show_status = MenuItem::with_id(app, "show-status", "Show status", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    MenuBuilder::new(app)
+    // Dark-merge: only render "Open dashboard" when the toggle is on.
+    // PR-2 flips the default; PR-3 retires the toggle entirely.
+    let open_dashboard = if cfg.dashboard_enabled {
+        Some(MenuItem::with_id(
+            app,
+            "open-dashboard",
+            "Open dashboard… (requires Hello)",
+            true,
+            None::<&str>,
+        )?)
+    } else {
+        None
+    };
+    let mut builder = MenuBuilder::new(app)
         .item(&status_label)
         .separator()
         .item(&accounts_submenu)
-        .separator()
+        .separator();
+    if let Some(open_dashboard) = open_dashboard.as_ref() {
+        builder = builder.item(open_dashboard).separator();
+    }
+    builder
         .item(&lock)
         .item(&open_folder)
         .item(&open_log)
@@ -551,12 +587,128 @@ fn handle_menu_event(app: &AppHandle, state: &state::AppState, id: &str) {
         "show-status" => {
             show_status(app, state);
         }
+        "open-dashboard" => {
+            // Hello-gated dashboard window. Spawn async — verify_user_presence
+            // is async because it crosses to the WinRT executor on Windows.
+            let app_handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = open_dashboard(&app_handle).await {
+                    error!(error = %e, "open_dashboard failed");
+                    notify(
+                        &app_handle,
+                        "Hawcx Agent",
+                        &format!("Couldn't open dashboard: {e}"),
+                    );
+                }
+            });
+        }
         other if other.starts_with(FORGET_PREFIX) => {
             let target = &other[FORGET_PREFIX.len()..];
             forget_account_by_hash(app, state, target);
         }
         _ => {} // ignore disabled labels
     }
+}
+
+/// Open (or focus) the Hello-gated dashboard window. The Hello prompt
+/// always fires on first open per session — `verify_user_presence`
+/// uses the universal cache key, separate from per-account caches, so
+/// a recent sign-in for `(config_id, email)` does NOT satisfy this gate.
+/// Subsequent opens within the 60s presence TTL skip the prompt.
+async fn open_dashboard(app: &AppHandle) -> Result<(), String> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+
+    biometric::verify_user_presence("Open Hawcx Agent dashboard")
+        .await
+        .map_err(|e| format!("Hello declined: {e}"))?;
+
+    // Singleton: focus existing window if present (don't spawn a second).
+    if let Some(existing) = app.get_webview_window(dashboard::DASHBOARD_WINDOW_LABEL) {
+        existing.show().map_err(|e| e.to_string())?;
+        existing.set_focus().map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    let window = WebviewWindowBuilder::new(
+        app,
+        dashboard::DASHBOARD_WINDOW_LABEL,
+        WebviewUrl::App("dashboard/index.html".into()),
+    )
+    .title("Hawcx Agent — Dashboard")
+    .inner_size(1024.0, 720.0)
+    .min_inner_size(720.0, 480.0)
+    .visible(true)
+    .resizable(true)
+    .build()
+    .map_err(|e| format!("Window build failed: {e}"))?;
+
+    // Defense-in-depth idle watchdog. The JS side has the primary
+    // 5-min timer + the dashboard_lock_and_hide IPC; if the JS bundle
+    // ever stalls (devtools-paused, infinite loop, etc.) the Rust side
+    // also clears the presence cache when the window has been blurred
+    // for long enough — 10 min, deliberately longer than the JS's 5 min
+    // so the JS path is the primary lock-out mechanism in practice.
+    install_dashboard_idle_watchdog(&window);
+
+    info!("Dashboard window opened (Hello passed)");
+    Ok(())
+}
+
+/// Watch for the dashboard window losing focus; if it stays blurred for
+/// `DASHBOARD_BLUR_LOCKOUT_SECS`, clear the universal presence cache so
+/// the next dashboard interaction (or open) requires fresh Hello.
+/// Re-arm on any `Focused(true)` event.
+fn install_dashboard_idle_watchdog(window: &tauri::WebviewWindow) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tauri::{Manager, WindowEvent};
+
+    /// 10 minutes — see open_dashboard's idle-watchdog comment.
+    const DASHBOARD_BLUR_LOCKOUT_SECS: u64 = 10 * 60;
+
+    // Generation counter: each blur event increments the counter and
+    // schedules a delayed task that no-ops if the counter changed (i.e.
+    // the window regained focus, was hidden, or was destroyed before
+    // the timer fired). `Focused(true)`, `Destroyed`, and the explicit
+    // hide path (`dashboard_lock_and_hide`) all bump the counter so
+    // every prior pending watchdog is invalidated.
+    let blur_gen = Arc::new(AtomicU64::new(0));
+    let app = window.app_handle().clone();
+
+    let blur_gen_inner = Arc::clone(&blur_gen);
+    window.on_window_event(move |event| {
+        match event {
+            WindowEvent::Focused(false) => {
+                let g = blur_gen_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                let app2 = app.clone();
+                let gen_check = Arc::clone(&blur_gen_inner);
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(DASHBOARD_BLUR_LOCKOUT_SECS)).await;
+                    if gen_check.load(Ordering::SeqCst) != g {
+                        return; // window refocused / hidden / destroyed before timer fired
+                    }
+                    biometric::clear_presence_cache();
+                    if let Some(w) = app2.get_webview_window(dashboard::DASHBOARD_WINDOW_LABEL) {
+                        let _ = w.hide();
+                    }
+                    info!(
+                        "Dashboard idle-locked via blur watchdog ({DASHBOARD_BLUR_LOCKOUT_SECS}s)"
+                    );
+                });
+            }
+            // Re-arming events. Bumping the generation invalidates any
+            // pending blur-watchdog task so it no-ops when its 10-min
+            // sleep completes. Without this, stacked timers fire 10 min
+            // after their respective blur events even if the user
+            // returned, signed in, and walked away again — periodically
+            // nuking the presence cache mid-session.
+            WindowEvent::Focused(true) | WindowEvent::Destroyed => {
+                blur_gen_inner.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    });
 }
 
 fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash: &str) {
@@ -617,7 +769,7 @@ fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash:
 
 fn rebuild_tray_menu(app: &AppHandle, state: &state::AppState) {
     if let Some(tray) = app.tray_by_id("hawcx-agent") {
-        match build_menu(app, state) {
+        match build_menu(app, state, &state.config) {
             Ok(menu) => {
                 if let Err(e) = tray.set_menu(Some(menu)) {
                     error!(error = ?e, "Failed to swap tray menu");
@@ -640,7 +792,7 @@ fn rebuild_tray_menu(app: &AppHandle, state: &state::AppState) {
 /// an operator correlating `email_hash=` rows in a diagnostics paste
 /// against on-disk artifacts would get false negatives. ASCII-fold
 /// gives byte-stable hashing across locales.
-fn redact_email(email: &str) -> String {
+pub(crate) fn redact_email(email: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest: [u8; 32] = Sha256::digest(email.trim().to_ascii_lowercase().as_bytes()).into();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
@@ -656,7 +808,7 @@ fn redact_email(email: &str) -> String {
 /// covered by spec §4.10 (private keys, decrypted material, signature
 /// bytes, full challenges); `tracing` is the source, so per-line
 /// discipline is already enforced upstream of this code.
-fn build_diagnostics_bundle(state: &state::AppState) -> Result<String, String> {
+pub(crate) fn build_diagnostics_bundle(state: &state::AppState) -> Result<String, String> {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(4096);
@@ -761,7 +913,7 @@ fn build_diagnostics_bundle(state: &state::AppState) -> Result<String, String> {
 /// seek to (len - 64 KiB), and scan forward — that's enough to cover
 /// 50 lines of structured tracing output (~200 bytes/line is typical)
 /// while keeping the read off the unbounded path.
-fn read_log_tail(n: usize) -> Result<Vec<String>, String> {
+pub(crate) fn read_log_tail(n: usize) -> Result<Vec<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
 
     /// 64 KiB window into the tail. At ~200 bytes per `tracing` line,
@@ -943,6 +1095,7 @@ mod tests {
                         enrolled_at_ms: 1_700_000_000_000,
                         expires_at_ms: 0,
                         last_used_at_ms: 1_700_000_000_000,
+                        tpm_key_handle_name: String::new(),
                     },
                     AccountSummary {
                         config_id: "cfg-A-12345678abcdef".into(),
@@ -951,6 +1104,7 @@ mod tests {
                         enrolled_at_ms: 1_700_000_000_000,
                         expires_at_ms: 0,
                         last_used_at_ms: 1_700_000_000_000,
+                        tpm_key_handle_name: "hawcx-uak-abcdef".into(),
                     },
                 ])
             }
@@ -960,6 +1114,7 @@ mod tests {
             base_url: url::Url::parse("https://example.test/").unwrap(),
             config_id: "cfg-A-12345678abcdef".into(),
             agent_port: 4443,
+            dashboard_enabled: false,
         });
         let mock = Arc::new(crate::idp_client::testing::MockIdpClient::ok("c", "d"));
         let state = state::AppState {
