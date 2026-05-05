@@ -1,5 +1,6 @@
 # Hawcx Desktop Agent — Security & Architecture
 
+**Author:** Selva Kumaraswamy, CTO
 **Audience:** engineers integrating with the agent, security reviewers, and
 future contributors. Pairs with [ARCHITECTURE.md](ARCHITECTURE.md) (one-page
 system map) and [hawcx-desktop-agent-poc-spec.md](../hawcx-desktop-agent-poc-spec.md)
@@ -154,12 +155,13 @@ period. Phase A.6 made the agent's storage layer use the second.
 
 | Primitive | Use | Crate / API | Parameters |
 |---|---|---|---|
-| X25519 ECDH | UAK ↔ peer shared secret (ss) | `x25519-dalek` | 32-byte secret, raw 32-byte derived ss |
-| HKDF-SHA256 | All key derivations from ss | `hkdf` | salt = stage-specific, info = `Symmetrickey0` / `Symmetrickey1` / `Symmetrickey2`, L = 256 bits |
-| AES-GCM-256 | combinedprs wrap, salt0 wrap, keyset wrap, TPM wrap | `aes-gcm` | 12-byte nonce, 16-byte tag, no AAD |
-| Ed25519 | Sign `challenge ‖ domain` | `ed25519-dalek` | RFC 8032; 64-byte signature |
-| SHA-256 | hindex transcript, file-name hashes, combinedprs hash for sk1 derivation | `sha2` | — |
-| RSA-2048 PKCS#1v1.5 | Hello-bound TPM credential signing (TpmKeyStore wrap-key derivation) | Windows `KeyCredentialManager` | Deterministic signature over a fixed canonical message |
+| **P-256 ECDH (TPM-resident)** | **Phase A.4 UAK ↔ peer shared secret. UAK private scalar never leaves the TPM.** SS handle returned by `NCryptSecretAgreement` is opaque, but the agent extracts the 32-byte SS via `NCryptDeriveKey(TRUNCATE)` to perform HKDF in Rust (see "Known deviation" below) — SS is `Zeroize`d after the expand and is not returned to the SDK. | Win32 NCrypt via `ncrypt::real::RealBackend` (`MS_PLATFORM_CRYPTO_PROVIDER`) | Persistent key created with `NCRYPT_EXPORT_POLICY_PROPERTY = 0`; ECDH via `NCryptSecretAgreement` returning an opaque handle |
+| X25519 ECDH | Phase A.3.1 (legacy) UAK ↔ peer shared secret | `x25519-dalek` | 32-byte secret, raw 32-byte derived ss. Records pre-PR-#10 still verify via this path until they age out / users re-enroll. |
+| HKDF-SHA256 | All key derivations from `SS`. **Currently runs in Rust** (`hkdf` crate) for both A.3.1 and A.4 — Microsoft Platform Crypto Provider rejects `BCRYPT_KDF_HKDF`'s parameter list (`NTE_INVALID_PARAMETER`) on commodity Win11 boxes, so the A.4 path extracts SS via `NCryptDeriveKey(TRUNCATE)` and HKDFs it in software. SS is `Zeroize`d after the expand. See [Known deviation](#known-deviation--hkdf-runs-in-agent-memory). | `hkdf` crate; intended NCrypt `KDF_HKDF` once the platform provider accepts it | salt = stage-specific, info = `Symmetrickey0` / `Symmetrickey1` / `Symmetrickey2` / `SS_tag` / `HDS`, L = 256 bits |
+| AES-GCM-256 | `combinedprs` wrap, salt0 wrap, keyset wrap, TPM wrap-key | `aes-gcm` | 12-byte nonce, 16-byte tag, no AAD |
+| Ed25519 | Sign `challenge ‖ domain`. Seed reconstructed via 2-of-2 XOR (`d_client` from wrapped `combinedprs`, `d_server` from IDP) | `ed25519-dalek` | RFC 8032; 64-byte signature; reconstructed `d_seed` zeroized via `Zeroizing` |
+| SHA-256 | hindex transcript, file-name hashes, `combinedprs` hash for `sk1` derivation, dfp `bui` (`@1`-suffixed) | `sha2` | — |
+| RSA-2048 PKCS#1v1.5 | Hello-bound TPM credential signing (`TpmKeyStore` wrap-key derivation) | Windows `KeyCredentialManager` | Deterministic signature over a fixed canonical message — HKDF-stretched into 256-bit AES wrap key |
 
 All primitives are FIPS-friendly choices. The `aws-lc-rs` rustls provider
 is installed at startup, replacing the default `ring` to keep the agent
@@ -171,10 +173,33 @@ on a single FIPS-pursuable stack.
 
 ### 5.1 The UAK (User Application Key)
 
-A 32-byte X25519 secret. The device's stable DH identity. Today the
-**SDK** generates and persists it (browser IndexedDB, non-extractable
-WebCrypto `CryptoKey`). In Phase A.3 it moves to the agent's
-`TpmKeyStore` as part of the `DeviceRecord` blob.
+The device's stable DH identity. Two generations live in the codebase; new enrollments only ever produce A.4.
+
+**Phase A.4 — TPM-resident P-256 (canonical, default).** A persistent NCrypt P-256 keypair created in `MS_PLATFORM_CRYPTO_PROVIDER` with `NCRYPT_EXPORT_POLICY_PROPERTY = 0`. The private scalar is non-extractable; it cannot leave the TPM. ECDH (`NCryptSecretAgreement`) returns an opaque secret handle. HKDF *should* run inside the TPM via `NCryptKeyDerivation(BCRYPT_KDF_HKDF)` — the profile (`Hawcx_v1_Windows_Agent_Profile.md §3`) requires it — but the Microsoft Platform Crypto Provider rejects that KDF's parameter list in practice, so the agent extracts the 32-byte SS via `NCryptDeriveKey(TRUNCATE)` and runs HKDF in the `hkdf` crate, then `Zeroize`s the SS buffer. The `SS` bytes therefore *do* transit Rust heap during the expand, but are not persisted and not returned over the loopback API; only the 32-byte derived outputs (`SK0`, `SK2`, `HDS`, `SS_tag`) cross the boundary back to the SDK. See [Known deviation](#known-deviation--hkdf-runs-in-agent-memory) for the full story and the deferred fix. The on-disk `DeviceRecord` carries only `tpm_key_handle_name` (a deterministic 64-hex string) — losing the file does not lose the key, and finding the file does not yield the key.
+
+#### Known deviation — HKDF runs in agent memory
+
+The profile (`Hawcx_v1_Windows_Agent_Profile.md §3`) specifies that all derivations from `SS` happen inside the TPM via `NCryptDeriveKey(BCRYPT_KDF_HKDF)`, so SS itself never appears in scalar form outside the chip. The Microsoft Platform Crypto Provider on commodity Win11 boxes rejects our `BCryptBufferDesc` parameter list with `NTE_INVALID_PARAMETER` when `BCRYPT_KDF_HKDF` is requested. The agent's `ncrypt::real::RealBackend::derive_hkdf` therefore:
+
+1. Calls `NCryptDeriveKey(TRUNCATE)` to read the raw 32-byte SS into a Rust `Vec<u8>`.
+2. Runs `hkdf::Hkdf::<Sha256>::new(Some(salt), &ss).expand(info, &mut out)` for each of `SK0`, `SK1`, `SK2`, `HDS`, `SS_tag`.
+3. `Zeroize`s the SS buffer.
+
+**What still holds:**
+
+- The UAK private scalar is genuinely TPM-resident and non-extractable. It cannot be exported.
+- Hello-gating still applies on every `NCryptSecretAgreement`.
+- Only the 32-byte HKDF outputs cross the loopback boundary back to the SDK (in the A.4 path).
+
+**What weakens vs. the profile:**
+
+- An attacker with code execution inside the agent process during a sign-in can read SS from the heap before `Zeroize` runs. Strictly weaker than the in-TPM-HKDF design, where the same attacker would only see HKDF outputs.
+
+**Deferred:** restore strict §3 compliance once a Windows / NCrypt build is found that accepts `BCRYPT_KDF_HKDF` against `MS_PLATFORM_CRYPTO_PROVIDER`. The fix is local to `derive_hkdf` — no caller signatures change.
+
+**Phase A.3.1 — X25519 (legacy).** Records enrolled before PR-#10 store a 32-byte X25519 secret inside the wrapped `DeviceRecord` (`uak_secret`). These continue to verify via the legacy in-memory path until they age out or users re-enroll. The `path` field in `challenge_handler`'s log line distinguishes `tpm_a4` from `legacy_a3_1`; once the legacy count hits zero we can delete `zka::handle_device_challenge`.
+
+The Phase A.2 framing where "the SDK generates and persists [the UAK]" no longer applies — the SDK fork's `RemoteCryptoStorage` round-trips through the agent for both legacy A.3.1 and current A.4 records.
 
 ### 5.2 The signing key
 
@@ -223,12 +248,11 @@ Hello prompt itself, so this isn't a new attack vector.
 
 ### 5.6 Presence cache
 
-Separately, `biometric.rs` keeps an `Option<Instant>` of the
-last-successful Hello. Within 5 minutes, `verify_user_presence` returns
-`Ok` immediately without an OS prompt. This serves the
-`/v1/presence_check` endpoint (the browser-side pre-gate). Universal
-across accounts on the same Windows session — see [CLAUDE.md
-"Per-user biometric isolation"](../CLAUDE.md) for the rationale.
+Separately, `biometric.rs` keeps a `HashMap<String, Instant>` of the last-successful Hello. **Default scope is per-account** — keyed on `(config_id, email)` so verifying as alice does not satisfy a subsequent verification as bob. **Default TTL is 60 seconds**, short enough that walk-away-and-back forces a fresh gate but long enough that picker-click → Hello → retry-click flows don't re-prompt. Both scope and TTL are operator-configurable via the dashboard's Settings tab (persisted to `settings.json`); `Universal` collapses every key to a single shared timestamp, `Disabled` (or TTL=0) skips the cache entirely.
+
+The cache is also written by `note_presence_for(config_id, email)`, called from `setup_handler`, `challenge_handler`, and `uak::derive_handler` after a successful keystore op when `is_hello_gated()` is true — this is the implicit-Hello path where Hello fires inside `TpmKeyStore`'s wrap-key derivation rather than via an explicit `verify_user_presence_for` call. Without `note_presence_for`, the cache (and `/v1/health::last_hello_age_seconds`) would only reflect explicit-gate paths and stay null after every successful sign-in.
+
+Cleared on agent restart, on the tray's "Lock now" action, and on `dashboard_lock_and_hide` (the dashboard's idle auto-lock). See [CLAUDE.md "Per-user biometric isolation"](../CLAUDE.md) for the cross-account rationale.
 
 ### 5.7 TLS material
 
@@ -252,16 +276,20 @@ CA chain.
 └── keys\
     ├── {sha256(email)}.key             # Phase 6 Ed25519, DPAPI-wrapped
     └── sdk\
-        ├── {sha256(email|cfg)}.dev     # Phase A DeviceRecord JSON,
-        │                               # TPM-wrapped (or DPAPI fallback)
+        ├── {sha256(email|cfg)}.dev     # DeviceRecord JSON,
+        │                               # TPM-wrapped (TpmKeyStore) or
+        │                               # DPAPI-wrapped (DpapiKeyStore fallback)
         └── {sha256(email|cfg)}.meta    # PLAINTEXT picker + replay-tuple
                                          # cache (config_id, email,
-                                         #  algorithm, enrolled_at,
-                                         #  expires_at, last_used_at,
+                                         #  algorithm, enrolled_at_ms,
+                                         #  expires_at_ms, last_used_at_ms,
+                                         #  tpm_key_handle_name,   ← A.4
                                          #  keyset_b64, hindex_b64,
                                          #  sk2_b64)
                                          # No private-key bytes.
 ```
+
+The `tpm_key_handle_name` field (added with the dashboard work, PR #15) is a deterministic 64-hex name that the agent uses to re-open the persistent NCrypt key on each sign-in. It is *not* a secret — anyone with the name and access to this Windows user's TPM can open the key, but doing that already requires running as this user, and `MS_PLATFORM_CRYPTO_PROVIDER` will fire Hello before it releases any signing capability. Surfacing the field in the plaintext sidecar lets the dashboard render the A.3.1-vs-A.4 phase pill without unwrapping the encrypted `.dev` blob.
 
 The plaintext `.meta` sidecar serves two purposes:
 
@@ -274,12 +302,16 @@ The plaintext `.meta` sidecar serves two purposes:
    "X ago" suffix in the tray submenu.
 
 2. **Replay-tuple cache (Phase A.3.1+).** `keyset_b64`, `hindex_b64`, and
-   `sk2_b64` are the IDP-replay tuple — the exact byte sequence the SDK
-   sends to the IDP on every login during the `device_challenge` flow.
-   They are protocol-public: the IDP receives them in plaintext over
-   TLS. Caching them locally lets the agent answer `uak_lookup` without
-   firing Hello (the wrap-key derivation is deferred to challenge time
-   when the Ed25519 secret is actually needed). See
+   `sk2_b64` are the IDP-replay tuple. Wire behavior is split: `keyset`
+   is uploaded to the IDP **once at registration** (TLS plaintext) and
+   stored server-side; `hindex` and `sk2` are re-transmitted on **every
+   subsequent login** so the IDP can retrieve the stored `keyset` and
+   decrypt it transiently per ceremony. See `Hawcx_v1_Windows_Agent_Profile.md §6`
+   step 8 and `§7` step 2. All three are protocol-public — the IDP
+   receives them in plaintext over TLS at the points described. Caching
+   all three locally lets the agent answer `uak_lookup` without firing
+   Hello (the wrap-key derivation is deferred to challenge time when
+   the Ed25519 secret is actually needed). See
    [`storage.rs::DeviceRecordMeta`](../agent/src-tauri/src/storage.rs)
    and the audit summary in §11.5 below.
 
@@ -328,10 +360,17 @@ without **a user's biometric click**. The user is in the loop.
 - TLS cert PEM (public).
 - Plaintext `.meta` sidecars including the IDP-replay tuple
   (`keyset_b64`, `hindex_b64`, `sk2_b64`). Per the protocol design,
-  these are sent to the IDP plaintext over TLS on every login — they
-  are not session-secret. With `sk2_b64` and `keyset_b64` together an
-  attacker can locally decrypt to reveal `Pus` (Ed25519 *public* key) +
-  `combinedsalt` + `d_server`. None of these alone enable signing.
+  `keyset` was uploaded to the IDP at registration (TLS plaintext) and
+  is held server-side; `hindex` and `sk2` are re-transmitted to the IDP
+  on every subsequent login (also TLS plaintext). None are
+  session-secret. With `sk2_b64` and `keyset_b64` together an attacker
+  with disk access can locally decrypt to reveal `Pus` (Ed25519 *public*
+  key) + `combinedsalt` + `d_server`. None of these alone enable
+  signing. Note that the local `.meta` cache exposes more than the
+  IDP's at-rest record store does: server-side, `Pus` is sealed inside
+  `keyset` and is not unwrapped except transiently per ceremony when a
+  fresh `sk2` arrives. The local cache trades that posture for picker
+  performance — see §11.5.
 
 **What they don't get:**
 - DPAPI-wrapped blobs without the user's Windows password / domain
@@ -360,9 +399,23 @@ sign-in flow and watching the user pass Hello.
 - Whatever the user explicitly authorizes during their session. Same
   threat as a stolen unlocked laptop with any other auth system.
 
-**Mitigation:** **Lock now** in the tray clears the in-memory caches so
-a returning user has to re-Hello. Otherwise we rely on the Windows
-session lock (Win+L). Auto-lock policy is the OS's responsibility.
+**What they don't get (post-PR-#15):**
+- Visibility of enrolled accounts via the dashboard. Pre-PR-#15 anyone
+  could right-click the tray and read the full Accounts submenu;
+  opening the dashboard window now requires a fresh Hello, and the
+  dashboard auto-locks after 5 minutes of idle (JS-side timer on
+  keydown/pointer/wheel) with a 10-minute Rust-side `Focused(false)`
+  watchdog as a defense-in-depth backstop. Re-opening requires fresh
+  Hello.
+
+**Mitigation:** **Lock now** in the tray clears the presence cache and
+the TPM wrap-key cache so a returning user has to re-Hello.
+`dashboard_lock_and_hide` (the auto-lock target) does the same and
+hides the dashboard window. Otherwise we rely on the Windows session
+lock (Win+L). Auto-lock policy is the OS's responsibility, but the
+dashboard's own idle-lock provides a useful second floor specifically
+for the case where the user's session is unlocked but the dashboard
+window has been left open and unattended.
 
 ### 7.4 Network attacker on the same LAN
 
@@ -470,26 +523,38 @@ age.
 
 | Phase | Status | Notes |
 |---|---|---|
-| 1 — Tray scaffold | ✅ Live | Tauri 2 tray; Tier-1 menu (Accounts, Lock now, Open folder, Show status) |
-| 2 — Localhost HTTPS | ✅ Live | Loopback bind verified, CORS allow-list, /v1/health probe |
-| 3 — Cert trust documentation | ✅ Doc | Admin Import-Certificate one-liner in DEMO.md |
-| 4 — Hello + crypto + DPAPI | ✅ Live | UserConsentVerifier wrapper, Ed25519, DPAPI key store |
-| 5 — IDP client trait | ✅ Live | reqwest+rustls; X-Config-Id header confirmed |
-| 6 — Enroll + authenticate handlers | ✅ Live | DPAPI-encrypted records on disk, Hello fires live |
-| 7 — SDK wrapper module | ✅ Live | TypeScript wrapper exposes `presence.gate()` and picker helpers |
-| 8 — Demo app | ✅ Live | Editorial SSO-style UI on Hawcx design system, end-to-end auth against staging IDP |
-| A — Full ZKA in Rust | 🟡 Partial | zka.rs implements X25519 + HKDF + AES-GCM + Ed25519. Round-trip tests pass. **Crypto interop with the IDP is not byte-exact** (see CLAUDE.md), so hooks are disabled by default. |
-| A.5 — Account picker | ✅ Live | Multi-account picker with hold-to-confirm, hairline rows, Geist Mono identifiers |
-| A.6 — TpmKeyStore | ✅ Live | KeyCredentialManager-bound wrap key with deterministic-signature → HKDF → AES-256, plaintext meta sidecar so picker doesn't burn Hello |
-| A.2 — SDK fork hooks | 🟡 Vendored, off | Patched `@hawcx/core/internal/device-handler.js` looks for `globalThis.__HAWCX_DEVICE_HANDLERS__`. Off until A.3 closes the byte-exact crypto gap. |
-| A.3 — Storage proxy | 🔭 Planned | Patch SDK's `CryptoStorage` to round-trip through agent. SDK keeps doing byte-exact crypto; agent owns persistence. See §11. |
-| Production hardening | 🔭 Planned | MSI installer, code signing, EV cert, auto-update, autostart at logon, real cert trust automation |
+| 1 — Tray scaffold | ✅ Shipped | Tauri 2 tray; multi-account submenu; "Lock now"; "Open log file"; "Copy diagnostics"; per-row "X ago" suffix |
+| 2 — Localhost HTTPS | ✅ Shipped | Loopback bind verified, CORS allow-list, `/v1/health` includes `bind` + `preconditions` block |
+| 3 — Cert trust documentation | ✅ Doc | `Import-Certificate` one-liner in DEMO.md (admin step) |
+| 4 — Hello + DPAPI fallback | ✅ Shipped | `UserConsentVerifier` wrapper, Ed25519, DPAPI key store |
+| 5 — IDP client trait | ✅ Shipped | reqwest+rustls; `X-Config-Id` header |
+| 6 — Enroll + authenticate handlers | ✅ Shipped (legacy) | Kept for back-compat tests; not on the live A.4 sign-in path |
+| 7 — SDK wrapper module | ✅ Shipped | TypeScript `HawcxDesktopPresence` (`presence.gate`, `listAccounts`); `AgentCryptoStorage` (Phase A.3 proxy) |
+| 8 — Demo app | ✅ Shipped | Editorial dark UI; three-preconditions panel mirrors §1; `/v1/health::preconditions` strip mirrors §12 |
+| A.2 — SDK fork hooks | 🪦 Retired | `globalThis.__HAWCX_DEVICE_HANDLERS__` deleted in PR #3; superseded by A.3 |
+| A.3 — Agent as canonical UAK store | ✅ Shipped (default on, PRs #1–#3) | `RemoteCryptoStorage` round-trips browser SDK reads/writes through the agent over loopback |
+| A.3.1 — Full byte-exact device challenge | ✅ Shipped (default on, PRs #4–#6) | Agent computes `keyset` + `hindex` byte-for-byte against `@hawcx/core` so the IDP marks the device trusted |
+| A.4 — TPM-resident UAK | ✅ Shipped (default on; sole enrollment path post-PR-#10) | P-256 NCrypt key in `MS_PLATFORM_CRYPTO_PROVIDER`, `dwExportPolicy=0`. NCrypt `KDF_HKDF` + `SS_tag` + 2-of-2 XOR per `Hawcx_v1_Windows_Agent_Profile`. `502 TPM_REQUIRED` on TPM-less hosts. UAK_LOST recovery on image-restore (PR #11). |
+| A.5 — Multi-account picker | ✅ Shipped | Hold-to-confirm rows, last-used sort |
+| A.6 — TpmKeyStore (Hello-bound wrap) | ✅ Shipped | `KeyCredentialManager` deterministic-signature → HKDF → AES-256; `.meta` sidecar avoids burning Hello on picker render |
+| Tray UX (PR #12) | ✅ Shipped | Red-dot TPM-unavailable badge; per-account "X ago"; tooltip; menu refresh on enroll/forget/sign-in |
+| Tray ops (PR #13) | ✅ Shipped | "Open log file" + "Copy diagnostics to clipboard"; redacted bundle (SHA-256-truncated emails, truncated `config_id`); regression-tested invariant |
+| Hello-gated dashboard (PR #15) | ✅ Shipped (opt-in via `HAWCX_AGENT_DASHBOARD_ENABLED=1`) | Tabs: Status / Accounts / Logs / Diagnostics. Two-layer IPC auth (capability ACL + per-call window-label guard). Idle auto-lock 5min JS / 10min Rust. Closes the §7.3 unattended posture. |
+| Dashboard exit guard (PR #16) | ✅ Shipped | `RunEvent::ExitRequested` distinguishes window-cascade close (prevented) from explicit Quit (`app.exit(0)` sets a non-`None` code that bypasses the guard). |
+| Plan: "Try to break it" §7 panel | ✅ Shipped | Lives in dashboard's Diagnostics tab. Was originally planned as an env-flag-gated HTTP route; reshaped into IPC commands when the dashboard landed. |
+| Future: agent-issued per-transaction signing | 🔭 Planned | High-stakes-action signing endpoint that binds biometric to specific structured payloads. See repo docs / brainstorming notes. |
+| Future: AI-agent capability tokens | 🔭 Planned | `dashboard_grant_capability` issuing TPM-signed, time-boxed, scope-limited tokens for local AI agents. |
+| Future: TPM attestation chain at enrollment | 🔭 Planned | EK cert + PCR quote in the enrollment payload for high-assurance buyers. |
+| Future: self-hosted / air-gapped IDP | 🔭 Planned | Helm chart / Docker Compose so the entire stack runs in-VPC. |
+| Production hardening | 🔭 Planned | MSI installer, code signing, EV cert, auto-update, autostart at logon, managed cert trust |
 
 ---
 
 ## 11. Phase A.3 design — agent as canonical UAK store
 
-**One-line:** today the agent runs *alongside* the SDK's WebCrypto+IndexedDB keystore (parallel enrollments). Phase A.3 makes the agent's keystore the single source of truth — the SDK's UAK lives only inside the agent, gated by Windows Hello, surviving Incognito and IndexedDB wipes.
+> **Historical — shipped 2026-05-01 across PRs #1–#3.** Retained here because the section explains the design rationale that the live code embodies. For the current state of UAK ownership see §5.1.
+
+**One-line:** before Phase A.3, the agent ran *alongside* the SDK's WebCrypto+IndexedDB keystore (parallel enrollments). Phase A.3 made the agent's keystore the single source of truth — the SDK's UAK lives only inside the agent, gated by Windows Hello, surviving Incognito and IndexedDB wipes.
 
 ### Where the UAK lives today
 
@@ -607,8 +672,15 @@ already concedes this case (§7.1).
 
 If any of these are violated, re-run the audit:
 
-1. The replay tuple is sent to the IDP plaintext on every login. (As
-   of Phase A.3.1: yes.)
+1. Wire transmission of the replay tuple, broken into two sub-claims:
+   (1a) `keyset` is uploaded to the IDP plaintext **once at
+   registration** and stored server-side (per `Hawcx_v1_Windows_Agent_Profile.md §5`
+   step 20, which returns `keyset` to the SDK; the SDK then forwards it
+   in `setup_device`). (1b) `hindex` and `sk2` are sent to the IDP
+   plaintext on **every subsequent login** during `request_challenge`
+   so the IDP can retrieve and unwrap the stored `keyset` per ceremony
+   (per `§6` step 8 + `§7` step 2). As of Phase A.3.1 / A.4: yes to
+   both.
 2. `combinedprs` (the wrapped Ed25519 signing seed) is **never** in
    `.meta`. (Confirmed by `DeviceRecordMeta` struct definition.)
 3. `keyset` decrypts to a structure that contains only `Pus`,

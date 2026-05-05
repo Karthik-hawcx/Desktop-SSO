@@ -17,6 +17,7 @@ mod handlers;
 mod idp_client;
 mod ncrypt;
 mod server;
+mod settings;
 mod state;
 mod storage;
 mod tls;
@@ -39,6 +40,13 @@ use tracing_subscriber::EnvFilter;
 
 fn main() {
     init_tracing();
+
+    // Load persisted settings from disk before any consumer (biometric,
+    // /v1/health) reads them. Lazy::new would otherwise defer the parse
+    // to the first read — fine for correctness, but it means the parse-
+    // failure warning would race with the first dashboard interaction
+    // instead of landing in the boot section of the log.
+    settings::init();
 
     // rustls 0.23 ships two CryptoProviders (aws-lc-rs + ring); since both are
     // pulled into our dep graph it refuses to pick one automatically. Pin
@@ -148,6 +156,8 @@ fn main() {
             dashboard::dashboard_forget_account,
             dashboard::dashboard_lock_now,
             dashboard::dashboard_lock_and_hide,
+            dashboard::dashboard_get_settings,
+            dashboard::dashboard_set_settings,
             dashboard::dashboard_probe_lan_reach,
             dashboard::dashboard_probe_meta_sidecar,
         ])
@@ -176,8 +186,25 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to build tauri application")
         .run(|_app_handle, event| {
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                info!("Hawcx Desktop Agent shutting down");
+            // The agent is a tray-resident background process; closing the
+            // dashboard window must NOT shut it down. Tauri's default
+            // behavior fires `ExitRequested` when the last window closes,
+            // which kills the whole app — including the tray icon and the
+            // localhost HTTPS server. `api.prevent_exit()` suppresses that
+            // path so the tray + server keep running.
+            //
+            // The actual quit path is the tray's `Quit` menu item, which
+            // calls `app.exit(0)` directly — that bypasses this guard
+            // because it's an explicit user-driven shutdown rather than a
+            // window-close cascade.
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if code.is_none() {
+                    // No exit code = window-close cascade or platform
+                    // shutdown signal. Keep the tray alive.
+                    api.prevent_exit();
+                } else {
+                    info!("Hawcx Desktop Agent shutting down");
+                }
             }
         });
 }
@@ -839,10 +866,11 @@ pub(crate) fn build_diagnostics_bundle(state: &state::AppState) -> Result<String
         ncrypt::is_available()
     );
     // `last_presence_seconds` returns None when the most-recent Hello
-    // is older than the 60s presence-cache TTL — not just "never fired
-    // since startup." Phrase the absence accordingly so an operator
-    // reading the bundle doesn't conclude the user has skipped Hello
-    // entirely when in fact they signed in 90s ago.
+    // is older than the configured presence-cache TTL — not "never fired
+    // since startup." Surface the configured TTL alongside so an
+    // operator reading the bundle can tell why a recent sign-in might
+    // not show up here.
+    let settings = settings::current();
     match biometric::last_presence_seconds() {
         Some(s) => {
             let _ = writeln!(out, "last_hello_age_seconds: {s}");
@@ -850,10 +878,17 @@ pub(crate) fn build_diagnostics_bundle(state: &state::AppState) -> Result<String
         None => {
             let _ = writeln!(
                 out,
-                "last_hello_age_seconds: (no Hello within last 60s presence TTL)"
+                "last_hello_age_seconds: (no Hello within last {}s presence TTL)",
+                settings.presence_ttl_secs
             );
         }
     }
+    let _ = writeln!(
+        out,
+        "presence_cache_ttl_secs: {}",
+        settings.presence_ttl_secs
+    );
+    let _ = writeln!(out, "presence_cache_scope: {:?}", settings.presence_scope);
 
     let _ = writeln!(out);
     let _ = writeln!(out, "Accounts");

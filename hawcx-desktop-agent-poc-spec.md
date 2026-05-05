@@ -1,5 +1,6 @@
 # Hawcx Desktop Agent — Proof of Concept Specification
 
+**Author:** Selva Kumaraswamy, CTO
 **Audience:** Claude Code (autonomous coding agent)
 **Owner:** SK / Hawcx Engineering
 **Target ship date:** 2 days from kickoff

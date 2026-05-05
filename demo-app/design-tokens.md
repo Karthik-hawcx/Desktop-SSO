@@ -1,5 +1,7 @@
 # Hawcx Design Tokens
 
+_Author: Selva Kumaraswamy, CTO_
+
 Source of truth: `src/app/globals.css` (`:root` + `.dark` blocks).
 Both blocks carry identical values because the app mounts with
 `<html className="dark">` and Tailwind's `darkMode: "class"` is active.

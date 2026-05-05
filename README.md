@@ -1,5 +1,7 @@
 # Hawcx Desktop Agent
 
+_Author: Selva Kumaraswamy, CTO_
+
 A Windows-only desktop daemon that **gates Hawcx authentication on Windows Hello** and owns the device-bound credential in TPM-resident hardware. Replaces the browser-side `@hawcx/core` UAK + ZKA crypto with a Rust agent so a Chrome user gets a sub-3-second biometric login that survives Incognito, browser-profile resets, and IndexedDB wipes.
 
 > **Status (2026-05-03):** Phase A.4 is the only enrollment path. UAK lives in the TPM as a P-256 NCrypt key (Microsoft Platform Crypto Provider). Hello-gates every sign-in. Falls back to a clean `502 TPM_REQUIRED` on TPM-less hardware.
@@ -36,34 +38,40 @@ A Windows-only desktop daemon that **gates Hawcx authentication on Windows Hello
 | **Compromise of browser storage** | UAK extractable from disk | UAK never leaves the TPM; signing requires a Hello prompt |
 | **Sign-in latency** | Network + WebCrypto + IndexedDB | Network + Hello + NCrypt sign (sub-3-second goal) |
 
-The agent is invisible — tray icon only, no main window. Demo runs in any browser at `http://localhost:3000` and talks to the agent over loopback HTTPS.
+By default the agent is invisible — tray icon only, no main window. Behind the `HAWCX_AGENT_DASHBOARD_ENABLED=1` flag the tray gains an "Open dashboard… (requires Hello)" entry that opens a Hello-gated diagnostics window (Status / Accounts / Logs / Diagnostics tabs); see [Demo experience](#demo-experience). Demo runs in any browser at `http://localhost:3000` and talks to the agent over loopback HTTPS.
 
 ---
 
 ## Repository layout
 
 ```
-agent/                          Tauri 2 + Rust desktop daemon (tray-only)
+agent/                          Tauri 2 + Rust desktop daemon
   src-tauri/
     src/
-      main.rs                   Entry, tray, AppState wiring
+      main.rs                   Entry, tray, AppState wiring, file-log appender,
+                                tray "Open log file" + "Copy diagnostics"
       server.rs                 axum + axum-server + rustls (127.0.0.1:4443)
       tls.rs                    rcgen self-signed cert (10-year POC validity)
-      biometric.rs              UserConsentVerifier wrapper + presence cache
+      biometric.rs              UserConsentVerifier wrapper + per-account
+                                presence cache (60s) + note_presence_for
       crypto.rs                 Ed25519 keygen + signing + base64url
       storage.rs                KeyStore trait + DPAPI/TPM impls + DeviceRecord
       tpm.rs                    KeyCredentialManager (Hello-bound AES wrap key)
       tray_icon.rs              Tray-icon variants (default + TPM-unavailable badge)
+      dashboard.rs              Hello-gated dashboard window IPC commands
+                                (PR #15; behind HAWCX_AGENT_DASHBOARD_ENABLED=1)
       ncrypt/                   Win32 NCrypt FFI for TPM-resident P-256 UAK
         mod.rs                  NCryptBackend trait + RealBackend selection
         real.rs                 Microsoft Platform Crypto Provider impl
         mock.rs                 In-memory P-256 (tests only)
       idp_client.rs             IdpClient trait + HawcxIdpClient + Mock
       wire.rs                   IDP request/response shapes
-      zka.rs                    ZKA primitives (DH, HKDF, AES-GCM)
-      zka_a4.rs                 Phase A.4 — TPM-resident UAK enrollment
+      zka.rs                    ZKA primitives (X25519 DH, HKDF, AES-GCM,
+                                Ed25519, dfp helpers — A.3.1 path)
+      zka_a4.rs                 Phase A.4 — TPM-resident P-256 UAK enrollment
       handlers/
-        health.rs               GET  /v1/health
+        health.rs               GET  /v1/health   (build_response shared with
+                                                   dashboard IPC)
         presence.rs             POST /v1/presence_check
         list_accounts.rs        GET  /v1/list_accounts
         uak.rs                  POST /v1/uak_{create,lookup,derive,delete}
@@ -71,6 +79,14 @@ agent/                          Tauri 2 + Rust desktop daemon (tray-only)
                                 POST /v1/device_challenge_full
         enroll.rs               POST /v1/enroll          (legacy groundwork)
         authenticate.rs         POST /v1/authenticate    (legacy groundwork)
+  ui/
+    index.html                  Tauri default app shell
+    dashboard/                  Hello-gated dashboard SPA
+      index.html                Tabs: Status / Accounts / Logs / Diagnostics
+      dashboard.css             ARIA tablist, prefers-reduced-motion,
+                                forced-colors honored
+      dashboard.js              Idle auto-lock (5min JS / 10min Rust backstop),
+                                "Try to break it" §7 panel
 
 sdk-wrapper/                    TypeScript module loaded by the demo browser
   src/
@@ -113,12 +129,19 @@ flowchart LR
         Wrapper["sdk-wrapper<br/>HawcxDesktopPresence"]
     end
 
+    subgraph User["User-facing agent surfaces (Tauri)"]
+        Tray["Tray menu<br/>Accounts · Lock now ·<br/>Open log · Copy diag"]
+        Dash["Dashboard window<br/>(Hello-gated, opt-in)<br/>Status / Accounts /<br/>Logs / Diagnostics"]
+    end
+
     subgraph Agent["Rust agent — 127.0.0.1:4443 (loopback HTTPS only)"]
         HTTP["axum router"]
-        Bio["biometric.rs<br/>UserConsentVerifier"]
+        IPC["Tauri IPC<br/>dashboard_*"]
+        Bio["biometric.rs<br/>UserConsentVerifier<br/>per-account 60s cache"]
         TPM["ncrypt/real.rs<br/>P-256 UAK<br/>Microsoft Platform CSP"]
-        Storage["storage.rs<br/>DPAPI + TpmKeyStore"]
-        ZKA["zka_a4.rs<br/>DH + HKDF + AES-GCM"]
+        WrapKey["tpm.rs<br/>KeyCredentialManager<br/>Hello-bound AES wrap"]
+        Storage["storage.rs<br/>TpmKeyStore + DPAPI"]
+        ZKA["zka_a4.rs<br/>HKDF + AES-GCM +<br/>2-of-2 XOR"]
     end
 
     subgraph IDP["Hawcx IDP — https://&lt;tenant&gt;.hawcx.com"]
@@ -133,9 +156,15 @@ flowchart LR
 
     Demo -->|"presence.gate(reason)"| Wrapper
     Wrapper -->|loopback HTTPS| HTTP
+    Tray -->|menu actions| IPC
+    Dash -->|"dashboard_* (window-pinned ACL)"| IPC
+    IPC --> Bio
+    IPC --> Storage
     HTTP --> Bio
     HTTP --> ZKA
     ZKA --> TPM
+    Storage --> WrapKey
+    WrapKey --> Bio
     HTTP --> Storage
     SDK -->|"X-Config-Id"| State
     Demo -->|"/api/exchange"| DemoSrv
@@ -291,15 +320,26 @@ Mirrors `SECURITY-ARCHITECTURE.md §1`'s central claim. Three live cards in the 
 
 ```
 I    Windows user unlocked              READY   ← agent reachable on 127.0.0.1:4443
-II   Windows Hello passed               VERIFIED ← last presence Ns ago (60s TTL)
+II   Windows Hello passed               VERIFIED ← last presence Ns ago (configurable TTL — default 60s)
 III  TPM present, key non-extractable   BOUND   ← MS_PLATFORM_CRYPTO_PROVIDER · export_policy=0
 ```
 
 Below the cards: a blockquote of the §1 claim verbatim ("Removing the laptop's disk doesn't help; running as a different Windows user doesn't help; phishing doesn't help."), then a §12 algorithm-constants strip — `profile · kdf · wrap · sig · kex · ksp · dfp · split` — pulled live from `/v1/health`. Refreshes on init, on the Re-check button, and after every successful sign-in.
 
-**"Try to break it" panel** *(planned — [docs/superpowers/plans/2026-05-04-try-to-break-it-panel.md](docs/superpowers/plans/2026-05-04-try-to-break-it-panel.md))*
+**"Try to break it" panel** *(shipped — see the dashboard's Diagnostics tab)*
 
-One button per `SECURITY-ARCHITECTURE.md §7` attacker scenario (`§7.1` cancel Hello / drop agent · `§7.2` open `.meta` sidecar / simulate UAK_LOST · `§7.3` Lock now · `§7.4` LAN-reach proof · `§7.5` different-Windows-user proof). Each row shows the expected wire-visible outcome and a `✓ / ✗` after the button is pressed. Gated behind `HAWCX_AGENT_DEBUG_PANEL=1` so production builds never expose the dev-only routes.
+One row per `SECURITY-ARCHITECTURE.md §7` attacker scenario (`§7.1` cancel Hello / drop agent · `§7.2` open `.meta` sidecar / simulate UAK_LOST · `§7.3` Lock now · `§7.4` LAN-reach proof · `§7.5` different-Windows-user proof). Each row shows the expected outcome and a live ✓/✗ after the probe runs. Lives in the Hello-gated dashboard window (PR #15) and is wired through the `dashboard_probe_*` IPC commands rather than the original env-flag-gated HTTP route plan.
+
+**Hello-gated dashboard window** *(shipped — PR #15 + redesign, opt-in via `HAWCX_AGENT_DASHBOARD_ENABLED=1`)*
+
+Tray gains an "Open dashboard… (requires Hello)" entry. Click → Hello prompt → a Tauri webview opens with four tabs styled with the canonical [demo-app `DESIGN.md`](demo-app/DESIGN.md) tokens (dark-first surface scale, hawcx-blue accents, Radio Canada Big + Geist + Geist Mono + Michroma type stack, hairline-only depth, aurora glow):
+
+- **Status** — plain-English summary leading with "Everything is working." Three preconditions ("Unlocked / Verified / Bound") with full-sentence explanations of what each one proves, plus the saved-sign-ins table (per-row Forget + Probe Meta). Live `/v1/health` poll.
+- **Activity** — Recent + Full log (search + level filter + auto-scroll + reveal-in-Explorer) + the redacted Diagnostics bundle (Rebuild + Copy).
+- **Settings** — operator-tunable presence cache scope (`per-account` / `universal` / `disabled`) + TTL (Off / 30s / 1m / 2m / 5m / 10m) + dashboard idle-lock minutes (1 / 5 / 10 / 15 / 30). Server-side values persist to `%APPDATA%\Hawcx\agent\settings.json`; idle minutes persist to `localStorage`.
+- **Engineering** — debug surface: the §1 verbatim claim blockquote, the §12 algorithm-constants strip, and the "Try to break it" table mapping each `SECURITY-ARCHITECTURE.md §7` attacker scenario to a probe button with live ✓/✗ result.
+
+**Two-layer IPC auth.** Tauri's `capabilities/dashboard.json` pins commands to the `"dashboard"` window label at the runtime layer; per-call `window.label() == "dashboard"` guards inside each command are the second layer. **Idle auto-lock** at the user-configured minute count (default 5) on the JS side, with a 10-minute Rust-side `Focused(false)` watchdog as a defense-in-depth backstop. Re-opening requires fresh Hello. This closes the §7.3 unattended-laptop posture — pre-PR-#15 anyone with physical access could right-click → see your enrolled accounts; now they need a biometric click first.
 
 ---
 
@@ -338,7 +378,7 @@ All endpoints live on `https://127.0.0.1:4443`. CORS is pinned. `X-Config-Id` is
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`  | `/v1/health` | Liveness + capability advertisement (`tpm_available`, supported methods, plus a `preconditions` block — `last_hello_age_seconds`, static `profile` constants per §12, and `tpm.{available, provider, export_policy, ready_to_sign}` — that drives the demo's three-preconditions panel). |
+| `GET`  | `/v1/health` | Liveness + capability advertisement: `version`, `bind` (loopback host:port reflecting the active `HAWCX_AGENT_PORT`), `tpm_available`, `supported_methods`, plus a `preconditions` block — `last_hello_age_seconds`, static `profile` constants per §12, and `tpm.{available, provider, export_policy, ready_to_sign}`. Drives the demo's three-preconditions panel and the dashboard's Status tab. |
 | `POST` | `/v1/presence_check` | Fire Hello; return `verified` / `cancelled`. Used by `presence.gate()`. |
 | `GET`  | `/v1/list_accounts` | Picker rows (one entry per enrolled `(config_id, email)`). |
 | `POST` | `/v1/uak_create` | Create UAK for `(config_id, email)`. |
@@ -434,7 +474,7 @@ See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
 | Picker rows say "—" instead of "X ago" | Both `last_used_at_ms` and `enrolled_at_ms` are `<= 0`, or the system clock drifted backward so the cached past timestamp is "in the future." `format_relative_time` returns "—" rather than producing nonsense. Records enrolled before `last_used_at_ms` landed still render their `enrolled_at_ms` (storage.rs falls back), so the dash is unusual in practice. |
 | Need to file a support ticket | Tray → **Copy diagnostics to clipboard** assembles a redacted bundle (version, TPM status, account count + email hashes, last 50 log lines). Paste into the ticket. **Open log file** opens `%LOCALAPPDATA%\Hawcx\agent\logs\agent.log` directly. |
 | Dashboard window won't appear | Set `HAWCX_AGENT_DASHBOARD_ENABLED=1` in the same shell that launches the agent (the toggle is dark-merge in PR-1; PR-2 flips the default). Tray will then show "Open dashboard… (requires Hello)"; clicking fires Windows Hello before the window opens. |
-| Dashboard hides itself unexpectedly | Idle auto-lock: 5-min JS timer resets on input + 10-min Rust blur-watchdog. Both clear the universal presence cache so the next open requires fresh Hello — by design (`SECURITY-ARCHITECTURE.md §7.3` posture). |
+| Dashboard hides itself unexpectedly | Idle auto-lock: configurable JS timer (default 5 min, 1–30 selectable in Settings) resets on input + 10-min Rust blur-watchdog. Both clear the universal presence cache so the next open requires fresh Hello — by design (`SECURITY-ARCHITECTURE.md §7.3` posture). |
 | NCrypt operation failed | New telemetry tags every NCrypt failure with the underlying NTSTATUS — grep agent logs for `ncrypt_error`. |
 
 ---

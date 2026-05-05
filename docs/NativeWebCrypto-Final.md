@@ -1,3 +1,7 @@
+# NativeWebCrypto — Final UAK Lifecycle
+
+_Author: Selva Kumaraswamy, CTO_
+
 1. Create a non-extractable private key/User App Key (UAK) in the vault using X25519 if available, else ECDH P-256  
    1. Discard public key  
    2. Let the private key opaque handle be UAKOH  

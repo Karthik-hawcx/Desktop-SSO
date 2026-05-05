@@ -1,5 +1,7 @@
 # Hawcx Desktop Agent — POC
 
+_Author: Selva Kumaraswamy, CTO_
+
 A Windows-only desktop agent that **gates Hawcx authentication on Windows Hello**, with a roadmap toward fully replacing the Hawcx Web SDK in Rust.
 
 > **End goal:** the Rust desktop agent owns the device-bound credential and performs the full Hawcx ZKA protocol natively (DPAPI-protected Ed25519 + AES-GCM-256 + DH/HKDF), so Chrome users get a sub-3-second biometric login with no browser-side crypto state.

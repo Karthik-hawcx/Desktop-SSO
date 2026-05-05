@@ -16,16 +16,19 @@
 //
 // Read commands ride on the open-time Hello (the user passed Hello to
 // open the window in the first place); the universal presence cache
-// (60s TTL) covers immediate post-open reads. Write commands re-gate
-// per-call via biometric::verify_user_presence_for or its underlying
-// store-level Hello (e.g. delete_device_record fires Hello on
-// TpmKeyStore via wrap-key derivation).
+// (configurable TTL — default 60s, see settings.rs) covers immediate
+// post-open reads. Write commands re-gate per-call via
+// biometric::verify_user_presence{_for} or their underlying store-level
+// Hello (e.g. delete_device_record fires Hello on TpmKeyStore via
+// wrap-key derivation; dashboard_set_settings calls verify_user_presence
+// explicitly because settings writes don't naturally hit the keystore).
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Window;
 
 use crate::biometric;
 use crate::handlers::health::{self, HealthResponse};
+use crate::settings::{self, AgentSettings};
 use crate::state::AppState;
 use crate::storage::AccountSummary;
 
@@ -212,6 +215,59 @@ pub async fn dashboard_lock_and_hide(window: Window) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Settings commands. The Settings tab lets the user adjust runtime knobs
+// (Hello presence cache TTL + scope). Reads ride on the open-time Hello;
+// writes also clear the presence cache so the new TTL/scope takes effect
+// from a clean slate (otherwise an old cached entry could silently
+// outlive a TTL reduction or scope tightening).
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn dashboard_get_settings(window: Window) -> Result<AgentSettings, String> {
+    require_dashboard_window(&window)?;
+    Ok(settings::current())
+}
+
+#[derive(Deserialize)]
+pub struct SetSettingsArgs {
+    pub presence_ttl_secs: u64,
+    pub presence_scope: settings::PresenceScope,
+}
+
+#[tauri::command]
+pub async fn dashboard_set_settings(
+    window: Window,
+    args: SetSettingsArgs,
+) -> Result<AgentSettings, String> {
+    require_dashboard_window(&window)?;
+    // Re-gate per-call. Settings writes change the auth posture itself
+    // (presence TTL, scope), so they ride on the same Hello-required
+    // contract the module-level comment promises for write commands.
+    // The presence cache typically covers immediate post-open writes
+    // (open-time Hello); on a stale dashboard this will fire one
+    // explicit prompt before the operator can tighten or weaken the
+    // cache.
+    biometric::verify_user_presence("Change Hawcx Agent settings")
+        .await
+        .map_err(|e| format!("Hello declined: {e}"))?;
+    let new = AgentSettings {
+        presence_ttl_secs: args.presence_ttl_secs,
+        presence_scope: args.presence_scope,
+    };
+    let canonical = settings::save(new).map_err(|e| e.to_string())?;
+    // Reset the cache so the new TTL/scope is the only signal in play.
+    // Without this, a 60s entry could survive a TTL drop to 10s for up
+    // to a minute, defeating the user's tightening.
+    biometric::clear_presence_cache();
+    let cleared = crate::tpm::clear_wrap_cache();
+    tracing::info!(
+        cleared_wrap = cleared,
+        "Caches cleared after settings change"
+    );
+    Ok(canonical)
+}
+
+// ---------------------------------------------------------------------------
 // Try-to-break-it probe commands. Read-only inspections of the agent's own
 // state, exercising SECURITY-ARCHITECTURE.md §7 attacker scenarios.
 // ---------------------------------------------------------------------------
@@ -280,10 +336,11 @@ pub async fn dashboard_probe_meta_sidecar(
             "sk2_b64 (protocol-public AES-GCM wrap key for keyset)".into(),
         ],
         explanation: "The .meta sidecar is plaintext by design. Per SECURITY-ARCHITECTURE.md \
-             §11.5 the cached fields are either picker metadata or protocol-public \
-             (sent to the IDP plaintext on every login). No private-key bytes are \
-             on this path. The wrapped DeviceRecord (.dev) holds the signing seed; \
-             that one is DPAPI- or TPM-wrapped per Phase A.4."
+             §11.5 the cached fields are either picker metadata or protocol-public: \
+             keyset went over the wire once at registration and is held server-side; \
+             hindex + sk2 are sent to the IDP plaintext on every subsequent login. \
+             No private-key bytes are on this path. The wrapped DeviceRecord (.dev) \
+             holds the signing seed; that one is DPAPI- or TPM-wrapped per Phase A.4."
             .to_string(),
     })
 }

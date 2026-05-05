@@ -364,10 +364,13 @@ struct DeviceRecordMeta {
     algorithm: String,
     enrolled_at_ms: i64,
     expires_at_ms: i64,
-    /// Phase A.3.1 IDP-replay tuple. NON-SECRET — sent to the IDP at every
-    /// login. Stored in plaintext .meta sidecar so `lookup_handler` can
-    /// surface them without firing Hello (no wrap-key derivation needed).
-    /// Empty for pre-A.3.1 records.
+    /// Phase A.3.1 IDP-replay tuple. NON-SECRET. Wire behavior:
+    /// `keyset` uploaded to the IDP once at registration and held
+    /// server-side; `hindex` + `sk2` re-transmitted on every subsequent
+    /// login (per Hawcx_v1_Windows_Agent_Profile §6 step 8 + §7 step 2).
+    /// Stored in plaintext .meta sidecar so `lookup_handler` can surface
+    /// them without firing Hello (no wrap-key derivation needed). Empty
+    /// for pre-A.3.1 records.
     #[serde(default)]
     keyset_b64: String,
     #[serde(default)]

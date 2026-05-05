@@ -2,6 +2,8 @@
 
 **TPM-Backed UAK via NCrypt Platform Provider with 2-of-2 XOR-Split Ed25519 Signing Key**
 
+_Author: Selva Kumaraswamy, CTO_
+
 ---
 
 ## 1. Overview
@@ -19,6 +21,8 @@ A note on algorithm pairing. The UAK is ECDH P-256 because TPM 2.0 universally s
 In what follows, **UAK** is the User App Key, an ECDH P-256 private scalar resident in the TPM, and **UAKOH** is its opaque handle (the persistent NCrypt key name plus provider handle, which together resolve to a live `NCRYPT_KEY_HANDLE` at runtime). **SS** is the shared secret produced by the TPM's ECDH derivation against a peer public key; it is held by NCrypt as an `NCRYPT_SECRET_HANDLE` and is never exposed to the agent in scalar form. **Pus** is the 32-byte Ed25519 public key generated at registration; **seed** is the 32-byte Ed25519 secret seed from which the private scalar and signing nonce are deterministically expanded per RFC 8032. The two XOR shares of `seed` are **`d_client`** (retained on the device) and **`d_server`** (retained on the server). **SK0**, **SK1**, **SK2** are the three HKDF-SHA256-derived symmetric keys with SS as input keying material, and **HDS** is the Hawcx Device Stamp, also derived from SS. **DFP** is the Device Fingerprint, **H(I)** is the registration index hash. **Mapp** is the signed message body, formed by appending the domain name to the server-issued challenge `m`. **Salt0**, **Salt1**, **Salt2** are 256-bit random salts produced by `BCryptGenRandom`. **combinedprs** is `d_client` wrapped under SK0; **combinedsalt** is `Salt0 || info` wrapped under SK1; **keyset** is `Pus || combinedsalt || d_server` wrapped under SK2 and held opaquely by the server.
 
 ## 3. Cryptographic environment
+
+> **Implementation status (2026-05-04).** The reference Rust implementation in `agent/src-tauri/src/ncrypt/real.rs` deviates from this section in one specific way: HKDF currently runs in agent memory, not inside the TPM. The Microsoft Platform Crypto Provider on commodity Win11 boxes rejects `NCryptDeriveKey(..., BCRYPT_KDF_HKDF, ...)`'s parameter list with `NTE_INVALID_PARAMETER`, so `RealBackend::derive_hkdf` extracts the 32-byte SS via `NCryptDeriveKey(TRUNCATE)` and runs HKDF-SHA256 in the `hkdf` crate, then `Zeroize`s the SS buffer. The UAK private scalar is still TPM-resident and non-extractable; the only deviation is where HKDF runs and the brief presence of SS in Rust heap. See [`docs/TECHNICAL-DESIGN.md` → Known deviation](TECHNICAL-DESIGN.md#known-deviation--hkdf-runs-in-agent-memory) for full impact and the deferred fix. The text below describes the intended end-state per the profile.
 
 The agent opens the Microsoft Platform Crypto Provider with `NCryptOpenStorageProvider(MS_PLATFORM_KEY_STORAGE_PROVIDER)`. Persistent keys created under this provider live inside the TPM and are scoped to the calling security principal. The agent must run as a stable principal — a fixed local user account or `LocalSystem` — so that the persistent key remains addressable across reboots.
 

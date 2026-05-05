@@ -1,7 +1,8 @@
 # Phase A.4 — TPM-resident UAK via NCrypt (P-256 ECDH)
 
 **Status:** approved
-**Author:** brainstormed with Claude on 2026-05-02
+**Author:** Selva Kumaraswamy, CTO
+**Drafted via:** brainstormed with Claude on 2026-05-02
 **Replaces:** the in-memory X25519 UAK lifecycle in `zka.rs::setup_device` (introduced in Phase A.3.1, currently on `main` after PR #4/#5/#6).
 
 ---

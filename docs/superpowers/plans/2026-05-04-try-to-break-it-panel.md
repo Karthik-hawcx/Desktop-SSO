@@ -4,6 +4,7 @@ phase: A.7-evaluator (out-of-band; not a protocol phase)
 created: 2026-05-04
 status: proposed
 owner: demo-app
+author: Selva Kumaraswamy, CTO
 ---
 
 # Try-to-break-it panel — implementation plan

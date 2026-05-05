@@ -32,12 +32,19 @@ pub enum NCryptError {
 /// Public interface every NCrypt operation flows through. The mock impl
 /// exists for unit tests; the real impl is installed at agent startup.
 ///
-/// Phase A.4 (Hawcx_v1_Windows_Agent_Profile §3, §12): the shared secret
-/// SS never leaves the TPM in scalar form. The trait exposes
-/// `secret_agreement` returning an opaque `SecretHandle`, and downstream
-/// keys are derived via `derive_hkdf` against that handle. SK0, SK1, SK2,
-/// HDS, and SS_tag are 32-byte HKDF outputs; the raw SS bytes are never
-/// available to agent code.
+/// Phase A.4 (Hawcx_v1_Windows_Agent_Profile §3, §12) targets the
+/// invariant "SS never leaves the TPM in scalar form". The trait shape
+/// reflects that target: `secret_agreement` returns an opaque
+/// `SecretHandle` and downstream keys are derived via `derive_hkdf`
+/// against that handle, so the trait *itself* does not expose SS bytes.
+/// SK0, SK1, SK2, HDS, and SS_tag are 32-byte HKDF outputs.
+///
+/// **Implementation deviation** — the real backend (`ncrypt::real`) does
+/// extract SS into Rust heap inside `derive_hkdf` before zeroizing it,
+/// because the Microsoft Platform Crypto Provider rejects
+/// `BCRYPT_KDF_HKDF`. See the comment at the top of `ncrypt/real.rs`
+/// and `docs/TECHNICAL-DESIGN.md` "Known deviation". The trait surface
+/// is unchanged; the deviation is internal to one function body.
 pub trait NCryptBackend: Send + Sync {
     /// Create a new persistent P-256 ECDH key bound to the TPM (or return
     /// the existing key if one already exists with this name). The real

@@ -1,5 +1,7 @@
 # Hawcx Desktop Agent — Engineering Notes
 
+_Author: Selva Kumaraswamy, CTO_
+
 A running journal of design decisions, gotchas, and architectural learnings
 for this project. Future sessions should consult this before re-deriving
 anything that's already been settled.
@@ -301,6 +303,36 @@ signature with `clockTolerance` once the SDK exposes the option.
 | Web SDK | `@hawcx/core@2.4.1` (ESM) |
 | Vendored fork | `demo-app/vendor/hawcx-core/` — patched device-handler.js + extension-resolved imports + inlined `sdkPackage` constant (was `import from "../package.json"`) |
 | CDN mappings (vendor relies on these) | `ky@1` and `neverthrow@8` via importmap |
+
+---
+
+## Frontend assets are embedded — restart-only is NOT enough
+
+**Editing files under `agent/ui/dashboard/` (HTML / CSS / JS / images)
+requires `cargo build`, not just an agent restart.** Tauri 2's
+`tauri::generate_context!()` macro at `main.rs::tauri::Builder::default().build(generate_context!())`
+enumerates `frontendDist` (set to `../ui` in `tauri.conf.json`) at compile
+time and embeds the file contents into the binary as `EmbeddedAssets`. The
+running agent serves the embedded snapshot from the binary, NOT the
+on-disk files.
+
+Symptom that catches you: edit `dashboard.css`, kill + start the agent,
+reopen the dashboard — you still see the old styles. This is the macro
+working as designed; `tauri::Builder` was given a context object, not a
+filesystem reference.
+
+The fix is one of:
+
+1. `cargo build` then restart the agent (the path everything else here
+   uses).
+2. Run `cargo tauri dev` from `agent/`, which sets `devUrl` to a
+   filesystem-watching dev server — at the cost of a second toolchain
+   that has to find the right Cargo + Node versions and isn't how the
+   tray-icon end-to-end is normally smoked.
+
+When the dashboard looks stale, check `Get-Item target\debug\hawcx-desktop-agent.exe`
+mtime against `Get-Item agent\ui\dashboard\dashboard.css` mtime. If the
+binary is older than the CSS, that's the whole story — rebuild.
 
 ---
 

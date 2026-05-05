@@ -1,5 +1,7 @@
 # Phase A.4 — TPM-resident UAK via NCrypt P-256 Implementation Plan
 
+_Author: Selva Kumaraswamy, CTO_
+
 **Status: ✅ Complete.** Shipped via PRs #7 (dark merge + Profile-faithful recipe) → #8 (single-Hello UX + TPM telemetry chip) → #9 (default flip) → #10 (drop `HAWCX_TPM_RESIDENT_UAK` toggle). Inline checkboxes were not ticked during execution; the merged commits on `main` are authoritative. The §11.3 acceptance gate is **partially met**: Tests A and B passed on the dev box; Tests C/D/E remain hardware-bound (different Windows user / second machine / TPM-less VM).
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

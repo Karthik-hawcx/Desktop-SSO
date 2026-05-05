@@ -1,6 +1,7 @@
 ---
 version: alpha
 name: Hawcx Admin Console
+author: Selva Kumaraswamy, CTO
 description: Editorial-meets-operator admin console for the Hawcx authentication platform — dark-first, brand-blue accented, hairline-rendered tables and panels with a subtle cool bias in every neutral.
 colors:
   # Canonical primary — hawcx-blue-600. Called out explicitly (not just as

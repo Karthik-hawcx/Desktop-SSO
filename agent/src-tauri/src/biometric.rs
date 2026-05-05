@@ -13,28 +13,46 @@ use windows::Security::Credentials::UI::{
     UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability,
 };
 
-/// Recent-presence cache, **per-account**. Each `(config_id, email)` pair
-/// has its own last-Hello timestamp; verifying as alice does not satisfy
-/// a subsequent verification as bob. Calls with no account context (the
-/// legacy `verify_user_presence` path) use the special key `__universal__`
-/// — those still cache, but only against each other.
+/// Recent-presence cache, **scope + TTL configurable** via the dashboard's
+/// Settings tab (persisted to `settings.json` — see `crate::settings`).
 ///
-/// TTL is short by design: 60 seconds. Long enough that a user clicking
-/// the picker, getting prompted, and clicking again to retry won't be
-/// re-prompted; short enough that walking-away-and-back forces a fresh
-/// gate.
+/// Default scope is per-account: each `(config_id, email)` pair has its
+/// own last-Hello timestamp, so verifying as alice does not satisfy a
+/// subsequent verification as bob. `Universal` collapses every key to
+/// `__universal__`. `Disabled` skips the cache entirely.
+///
+/// Default TTL is 60 seconds — short enough that walking-away-and-back
+/// forces a fresh gate, long enough that picker click → Hello → retry
+/// click flows don't re-prompt. Operators can lower or raise this via
+/// the Settings tab; `0` means "no caching" (same as `Disabled` scope).
 ///
 /// Cleared on agent restart and on the tray's "Lock now" action.
 type PresenceCache = HashMap<String, Instant>;
 static PRESENCE_CACHE: Lazy<Mutex<PresenceCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
-const PRESENCE_TTL: Duration = Duration::from_secs(60);
 const UNIVERSAL_KEY: &str = "__universal__";
 
-fn cache_key(account: Option<(&str, &str)>) -> String {
-    match account {
-        Some((cfg, email)) => format!("{cfg}|{email}"),
-        None => UNIVERSAL_KEY.to_string(),
+fn presence_ttl() -> Duration {
+    Duration::from_secs(crate::settings::current().presence_ttl_secs)
+}
+
+/// `Some(key)` when the cache should be consulted/written for this call.
+/// `None` when caching is disabled (TTL=0 OR scope=Disabled), in which
+/// case callers must skip both the read and the write paths.
+fn cache_key(account: Option<(&str, &str)>) -> Option<String> {
+    let s = crate::settings::current();
+    if !crate::settings::caching_active(&s) {
+        return None;
     }
+    use crate::settings::PresenceScope;
+    Some(match s.presence_scope {
+        PresenceScope::Universal => UNIVERSAL_KEY.to_string(),
+        PresenceScope::PerAccount => match account {
+            Some((cfg, email)) => format!("{cfg}|{email}"),
+            None => UNIVERSAL_KEY.to_string(),
+        },
+        // Disabled is filtered above by caching_active().
+        PresenceScope::Disabled => unreachable!(),
+    })
 }
 
 pub fn clear_presence_cache() {
@@ -47,15 +65,19 @@ pub fn clear_presence_cache() {
 /// specifically, when `TpmKeyStore` triggers Hello implicitly during
 /// wrap-key derivation (`KeyCredentialManager::request_signature`). The
 /// keystore op succeeding implies Hello passed; we record `now()` so the
-/// 60s presence cache reflects it and `/v1/health` can surface
+/// presence cache reflects it and `/v1/health` can surface
 /// `last_hello_age_seconds` correctly.
 ///
 /// Caller should invoke this *after* the keystore op returns Ok and only
 /// when `KeyStore::is_hello_gated()` is true (i.e. Hello fired implicitly,
 /// not via the explicit `verify_user_presence_for` path which already
 /// records on success).
+///
+/// No-op when caching is disabled (TTL=0 or scope=Disabled).
 pub fn note_presence_for(config_id: &str, email: &str) {
-    let key = cache_key(Some((config_id, email)));
+    let Some(key) = cache_key(Some((config_id, email))) else {
+        return;
+    };
     if let Ok(mut g) = PRESENCE_CACHE.lock() {
         g.insert(key, Instant::now());
     }
@@ -63,16 +85,18 @@ pub fn note_presence_for(config_id: &str, email: &str) {
 
 /// Returns Some(seconds_since_last_hello) for the most-recent valid cache
 /// entry across any account, else None. Used by the tray "Show status"
-/// toast. (The toast is a glance-level summary, so a global "most recent"
-/// is the right semantic; the per-account scoping still applies to the
-/// actual verify path.)
+/// toast and `/v1/health`. The TTL window is whatever the operator
+/// configured (default 60s). When caching is disabled, always returns
+/// None — the cache is empty by construction, so callers can't infer
+/// "Hello recently passed" from an absence here.
 pub fn last_presence_seconds() -> Option<u64> {
     let g = PRESENCE_CACHE.lock().ok()?;
+    let ttl = presence_ttl();
     let now = Instant::now();
     let mut best: Option<u64> = None;
     for &t in g.values() {
         let elapsed = now.duration_since(t);
-        if elapsed <= PRESENCE_TTL {
+        if elapsed <= ttl {
             let secs = elapsed.as_secs();
             best = Some(match best {
                 Some(prev) => prev.min(secs),
@@ -131,17 +155,20 @@ async fn verify_user_presence_inner(
     reason: &str,
 ) -> Result<(), BiometricError> {
     let key = cache_key(account);
+    let ttl = presence_ttl();
 
-    if let Ok(g) = PRESENCE_CACHE.lock() {
-        if let Some(when) = g.get(&key) {
-            let elapsed = when.elapsed();
-            if elapsed <= PRESENCE_TTL {
-                tracing::info!(
-                    cache_key = %key,
-                    age_s = elapsed.as_secs(),
-                    "Presence cache hit; skipping Hello prompt"
-                );
-                return Ok(());
+    if let Some(ref k) = key {
+        if let Ok(g) = PRESENCE_CACHE.lock() {
+            if let Some(when) = g.get(k) {
+                let elapsed = when.elapsed();
+                if elapsed <= ttl {
+                    tracing::info!(
+                        cache_key = %k,
+                        age_s = elapsed.as_secs(),
+                        "Presence cache hit; skipping Hello prompt"
+                    );
+                    return Ok(());
+                }
             }
         }
     }
@@ -152,8 +179,10 @@ async fn verify_user_presence_inner(
         .map_err(|_| BiometricError::Join)?;
 
     if outcome.is_ok() {
-        if let Ok(mut g) = PRESENCE_CACHE.lock() {
-            g.insert(key, Instant::now());
+        if let Some(k) = key {
+            if let Ok(mut g) = PRESENCE_CACHE.lock() {
+                g.insert(k, Instant::now());
+            }
         }
     }
     outcome

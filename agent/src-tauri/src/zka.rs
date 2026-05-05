@@ -165,8 +165,10 @@ pub struct DeviceRecord {
     #[zeroize(skip)]
     #[serde(default)]
     pub ed25519_secret: [u8; 32],
-    /// IDP-replay material. NON-SECRET — sent to the IDP on every login.
-    /// Stored in plaintext .meta sidecar (see storage.rs).
+    /// IDP-replay material. NON-SECRET. `keyset` uploaded to the IDP
+    /// once at registration; `hindex` + `sk2` re-transmitted on every
+    /// subsequent login (per Hawcx_v1_Windows_Agent_Profile §6 step 8
+    /// + §7 step 2). Stored in plaintext .meta sidecar (see storage.rs).
     #[zeroize(skip)]
     #[serde(default)]
     pub keyset_b64: String,

@@ -28,9 +28,23 @@ if (!window.__TAURI__ || !window.__TAURI__.core) {
 }
 
 const invoke = window.__TAURI__.core.invoke;
-const IDLE_TIMEOUT_SECS = 5 * 60;
 const STATUS_POLL_MS = 1000;
 const LOGS_POLL_MS = 2000;
+
+// Idle auto-lock minutes — UI-only setting persisted in localStorage so the
+// user's choice survives page reloads. Server-side TTL/scope live in the
+// Rust settings store (see settings.rs / dashboard_get_settings).
+const IDLE_KEY = 'hawcx.dashboard.idle_minutes';
+const IDLE_DEFAULT_MIN = 5;
+function getIdleMinutes() {
+  const raw = localStorage.getItem(IDLE_KEY);
+  const n = raw === null ? NaN : parseInt(raw, 10);
+  return Number.isFinite(n) && n >= 1 && n <= 60 ? n : IDLE_DEFAULT_MIN;
+}
+function setIdleMinutes(n) {
+  localStorage.setItem(IDLE_KEY, String(n));
+  resetIdle();
+}
 
 // ---------- tabs ----------
 
@@ -65,13 +79,14 @@ document.querySelector('[role="tablist"]').addEventListener('keydown', (e) => {
 let idleTimer;
 function resetIdle() {
   clearTimeout(idleTimer);
+  const ms = getIdleMinutes() * 60 * 1000;
   idleTimer = setTimeout(async () => {
     try {
       await invoke('dashboard_lock_and_hide');
     } catch (e) {
       console.error('[dashboard] lock_and_hide failed', e);
     }
-  }, IDLE_TIMEOUT_SECS * 1000);
+  }, ms);
 }
 ['keydown', 'pointerdown', 'pointermove', 'wheel'].forEach((evt) =>
   document.addEventListener(evt, resetIdle, { passive: true }),
@@ -129,7 +144,8 @@ const statusEls = {
   precondIIDetail: document.getElementById('precond-ii-detail'),
   precondIII: document.getElementById('precond-iii'),
   precondIIIDetail: document.getElementById('precond-iii-detail'),
-  cards: document.querySelectorAll('.card.precondition'),
+  // Three precondition rows in document order, indexed I/II/III.
+  checks: document.querySelectorAll('li.check'),
   events: document.getElementById('status-events'),
   cProfile: document.getElementById('c-profile'),
   cKdf: document.getElementById('c-kdf'),
@@ -139,6 +155,16 @@ const statusEls = {
   cDfp: document.getElementById('c-dfp'),
   cSplit: document.getElementById('c-split'),
 };
+
+// Map 'verified / awaiting / unavailable' state to plain-English labels for
+// the Status checks. Keeps both the visible word and the className modifier
+// in one place — the JS no longer leaks 'READY' / 'AWAITING' all-caps copy.
+function applyCheck(el, state, labelOverride) {
+  const labels = { ready: 'Verified', warn: 'Pending', fail: 'Unavailable' };
+  const cls = state === 'fail' ? 'fail' : state === 'warn' ? 'warn' : 'ready';
+  el.className = `check ${cls}`;
+  return labelOverride ?? labels[cls];
+}
 
 async function refreshStatus() {
   try {
@@ -152,28 +178,38 @@ async function refreshStatus() {
     // render correctly here.
     statusEls.topbarBind.textContent = h.bind ?? '127.0.0.1:?';
     statusEls.topbarTpm.textContent = tpm.available ? 'TPM ready' : 'TPM unavailable';
-    statusEls.topbarTpm.className = `pill ${tpm.available ? 'tpm-ready' : 'tpm-unavailable'}`;
+    statusEls.topbarTpm.className = `live ${tpm.available ? 'tpm-ready' : 'tpm-unavailable'}`;
 
     // Banner
     statusEls.banner.hidden = tpm.available;
 
-    // Cards
-    statusEls.cards[0].className = 'card precondition ready';
-    statusEls.precondI.textContent = 'READY';
+    // Checks I — Windows session is unlocked. The agent answering /v1/health
+    // is the proof; if we got here, the answer is yes.
+    statusEls.precondI.textContent = applyCheck(statusEls.checks[0], 'ready', 'Unlocked');
 
+    // Checks II — Hello presence. Pull the configured TTL from the Status
+    // tab so the explanation reflects whatever the operator has set.
     const helloAge = h.preconditions.last_hello_age_seconds;
     const helloOk = helloAge !== null && helloAge !== undefined;
-    statusEls.cards[1].className = `card precondition ${helloOk ? 'ready' : 'warn'}`;
-    statusEls.precondII.textContent = helloOk ? 'VERIFIED' : 'AWAITING';
+    statusEls.precondII.textContent = applyCheck(
+      statusEls.checks[1],
+      helloOk ? 'ready' : 'warn',
+      helloOk ? 'Verified' : 'Awaiting',
+    );
     statusEls.precondIIDetail.textContent = helloOk
-      ? `last presence ${helloAge}s ago (60s TTL)`
-      : 'no Hello within last 60s presence TTL';
+      ? `Last Hello ${helloAge}s ago.`
+      : 'Sign in once — Hello hasn’t fired in the current session window.';
 
-    statusEls.cards[2].className = `card precondition ${tpm.ready_to_sign ? 'ready' : tpm.available ? 'warn' : 'fail'}`;
-    statusEls.precondIII.textContent = tpm.ready_to_sign ? 'BOUND' : tpm.available ? 'IDLE' : 'UNAVAILABLE';
+    // Checks III — TPM binding state.
+    const tpmState = tpm.ready_to_sign ? 'ready' : tpm.available ? 'warn' : 'fail';
+    statusEls.precondIII.textContent = applyCheck(
+      statusEls.checks[2],
+      tpmState,
+      tpm.ready_to_sign ? 'Bound' : tpm.available ? 'Idle' : 'Unavailable',
+    );
     statusEls.precondIIIDetail.textContent = tpm.available
-      ? `${tpm.provider} · export_policy=${tpm.export_policy}`
-      : 'No NCrypt RealBackend installed at startup.';
+      ? `Provider: ${tpm.provider}. The signing key never leaves the chip.`
+      : 'No TPM signing backend at startup. New enrollments will fail.';
 
     // Constants strip
     const p = h.preconditions.profile;
@@ -221,7 +257,7 @@ async function refreshAccounts() {
     accountsCache = await invoke('dashboard_list_accounts');
     renderAccounts();
   } catch (e) {
-    accountsEls.tbody.innerHTML = `<tr><td colspan="6" class="muted center">load failed: ${e}</td></tr>`;
+    accountsEls.tbody.innerHTML = `<tr><td colspan="5" class="muted center">load failed: ${e}</td></tr>`;
   }
 }
 
@@ -231,7 +267,7 @@ function renderAccounts() {
   accountsEls.count.textContent = `${rows.length} ${rows.length === 1 ? 'account' : 'accounts'}`;
 
   if (rows.length === 0) {
-    accountsEls.tbody.innerHTML = `<tr><td colspan="6" class="muted center">${
+    accountsEls.tbody.innerHTML = `<tr><td colspan="5" class="muted center">${
       accountsCache.length === 0 ? '(no accounts enrolled)' : '(no matches)'
     }</td></tr>`;
     return;
@@ -241,15 +277,13 @@ function renderAccounts() {
   accountsEls.tbody.innerHTML = '';
   for (const a of rows) {
     const tr = document.createElement('tr');
-    const phase = a.tpm_key_handle_name ? 'A.4' : 'A.3.1';
     tr.innerHTML = `
       <td>${a.email}</td>
       <td title="${a.config_id}">${shortId(a.config_id)}</td>
-      <td><span class="phase-pill ${phase === 'A.4' ? 'a4' : 'a31'}">${phase}</span></td>
       <td>${fmtRelative(now, a.last_used_at_ms)}</td>
       <td>${fmtRelative(now, a.enrolled_at_ms)}</td>
       <td class="actions-col">
-        <button type="button" data-action="probe-meta" data-cfg="${a.config_id}" data-email="${a.email}">Probe meta</button>
+        <button type="button" data-action="probe-meta" data-cfg="${a.config_id}" data-email="${a.email}">Probe</button>
         <button type="button" data-action="forget" data-cfg="${a.config_id}" data-email="${a.email}">Forget</button>
       </td>
     `;
@@ -285,7 +319,7 @@ accountsEls.tbody.addEventListener('click', async (e) => {
       probeBtn.dataset.email = email;
       row.className = 'probe-result info';
       row.textContent = `${res.fields.length} plaintext fields. ${res.explanation.slice(0, 120)}…`;
-      activateTab('diagnostics');
+      activateTab('engineering');
     } catch (err) {
       alert(`Probe failed: ${err}`);
     }
@@ -440,6 +474,109 @@ document.querySelectorAll('[data-action]').forEach((btn) => {
   });
 });
 
+// ---------- settings tab ----------
+
+const settingsEls = {
+  form: document.getElementById('settings-form'),
+  idle: document.getElementById('set-idle-min'),
+  helloTtl: document.getElementById('set-hello-ttl'),
+  scopeRadios: document.querySelectorAll('input[name="set-presence-scope"]'),
+  status: document.getElementById('set-status'),
+  save: document.getElementById('set-save'),
+  reset: document.getElementById('set-reset'),
+};
+
+const SETTINGS_DEFAULTS = {
+  idle_minutes: 5,
+  presence_ttl_secs: 60,
+  presence_scope: 'per-account',
+};
+
+function readScopeRadio() {
+  for (const r of settingsEls.scopeRadios) if (r.checked) return r.value;
+  return 'per-account';
+}
+
+function writeScopeRadio(value) {
+  for (const r of settingsEls.scopeRadios) r.checked = r.value === value;
+}
+
+function flashStatus(text, kind = 'ok') {
+  settingsEls.status.textContent = text;
+  settingsEls.status.className = `muted setting-status ${kind}`;
+  setTimeout(() => {
+    settingsEls.status.textContent = '';
+    settingsEls.status.className = 'muted setting-status';
+  }, 2400);
+}
+
+async function loadSettings() {
+  // Idle is JS-only (localStorage); the rest comes from the agent so
+  // restart-vs-keep-open dashboards see the same persisted truth.
+  settingsEls.idle.value = String(getIdleMinutes());
+
+  try {
+    const s = await invoke('dashboard_get_settings');
+    settingsEls.helloTtl.value = String(s.presence_ttl_secs);
+    writeScopeRadio(s.presence_scope);
+  } catch (e) {
+    flashStatus(`load failed: ${e}`, 'fail');
+  }
+}
+
+settingsEls.idle.addEventListener('change', () => {
+  const n = parseInt(settingsEls.idle.value, 10);
+  if (Number.isFinite(n) && n >= 1 && n <= 60) {
+    setIdleMinutes(n);
+  }
+});
+
+settingsEls.form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const ttl = parseInt(settingsEls.helloTtl.value, 10);
+  if (!Number.isFinite(ttl) || ttl < 0 || ttl > 3600) {
+    flashStatus('Invalid TTL', 'fail');
+    return;
+  }
+  const scope = readScopeRadio();
+  settingsEls.save.disabled = true;
+  try {
+    const canonical = await invoke('dashboard_set_settings', {
+      args: { presence_ttl_secs: ttl, presence_scope: scope },
+    });
+    settingsEls.helloTtl.value = String(canonical.presence_ttl_secs);
+    writeScopeRadio(canonical.presence_scope);
+    // Idle is local-only — write it now so a saved form click also commits
+    // any in-progress idle change.
+    const idleN = parseInt(settingsEls.idle.value, 10);
+    if (Number.isFinite(idleN)) setIdleMinutes(idleN);
+    flashStatus('Saved · caches reset', 'ok');
+  } catch (err) {
+    flashStatus(`Save failed: ${err}`, 'fail');
+  } finally {
+    settingsEls.save.disabled = false;
+  }
+});
+
+settingsEls.reset.addEventListener('click', async () => {
+  if (!confirm('Reset all settings to defaults? Hello will fire on the next operation.')) return;
+  settingsEls.idle.value = String(SETTINGS_DEFAULTS.idle_minutes);
+  settingsEls.helloTtl.value = String(SETTINGS_DEFAULTS.presence_ttl_secs);
+  writeScopeRadio(SETTINGS_DEFAULTS.presence_scope);
+  setIdleMinutes(SETTINGS_DEFAULTS.idle_minutes);
+  try {
+    await invoke('dashboard_set_settings', {
+      args: {
+        presence_ttl_secs: SETTINGS_DEFAULTS.presence_ttl_secs,
+        presence_scope: SETTINGS_DEFAULTS.presence_scope,
+      },
+    });
+    flashStatus('Defaults restored', 'ok');
+  } catch (err) {
+    flashStatus(`Reset failed: ${err}`, 'fail');
+  }
+});
+
 // ---------- bootstrap ----------
 
 (async function init() {
@@ -447,6 +584,7 @@ document.querySelectorAll('[data-action]').forEach((btn) => {
   await refreshAccounts();
   await refreshLogs();
   await refreshDiagnostics();
+  await loadSettings();
 
   // Live polling, paused when the document is hidden.
   setInterval(() => {
@@ -455,7 +593,7 @@ document.querySelectorAll('[data-action]').forEach((btn) => {
   setInterval(() => {
     const isLogsVisible =
       document.visibilityState === 'visible' &&
-      document.querySelector('[data-tab="logs"]').classList.contains('active');
+      document.querySelector('[data-tab="activity"]').classList.contains('active');
     if (isLogsVisible) refreshLogs();
   }, LOGS_POLL_MS);
 

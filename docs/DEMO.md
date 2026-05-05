@@ -1,5 +1,7 @@
 # Hawcx Desktop Agent — Demo Walkthrough
 
+_Author: Selva Kumaraswamy, CTO_
+
 This guide walks through running the Hawcx Desktop Agent POC end-to-end on a clean Windows 11 22H2+ machine.
 
 ## Prerequisites

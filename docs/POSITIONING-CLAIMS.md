@@ -1,5 +1,7 @@
 # Positioning claims — what's true today, what's true at GA
 
+_Author: Selva Kumaraswamy, CTO_
+
 A claim-by-claim ledger for security-architect and CISO reads. Each row maps a piece of marketing copy to the code path or doc section that backs it, plus an honest delta so the buyer's security team doesn't catch a gap during diligence.
 
 > Status reflects `main` as of 2026-05-01, with Phase A.3 shipped: agent is the canonical UAK store, vendored fork patches landed, `ENABLE_AGENT_CRYPTOSTORAGE` is on by default with graceful IndexedDB fallback.

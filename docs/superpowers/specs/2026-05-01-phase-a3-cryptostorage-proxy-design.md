@@ -3,6 +3,7 @@
 **Date:** 2026-05-01
 **Status:** Draft for review
 **Owner:** Hawcx Desktop Agent team
+**Author:** Selva Kumaraswamy, CTO
 **Predecessor docs:** [`docs/SECURITY-ARCHITECTURE.md §11`](../../SECURITY-ARCHITECTURE.md), [`docs/POSITIONING-CLAIMS.md`](../../POSITIONING-CLAIMS.md), [`CLAUDE.md`](../../../CLAUDE.md)
 
 ---

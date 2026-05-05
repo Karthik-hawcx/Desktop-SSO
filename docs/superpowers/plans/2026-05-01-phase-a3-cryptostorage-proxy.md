@@ -1,5 +1,7 @@
 # Phase A.3 — `CryptoStorage` proxy implementation plan
 
+_Author: Selva Kumaraswamy, CTO_
+
 **Status: ✅ Complete.** Shipped via PRs #1, #2, #3 (dark merge → toggle flip → cleanup). Inline checkboxes were not ticked during implementation; the merged commits on `main` are authoritative. Subsequent A.3.1 (full byte-exact) and A.4 (TPM-resident UAK) supersede the toggle/legacy paths described in the later tasks here — read this plan for historical context only.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

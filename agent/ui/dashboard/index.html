@@ -4,75 +4,279 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Hawcx Agent — Dashboard</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&family=Geist+Mono:wght@400;500&family=Radio+Canada+Big:wght@500;600;700&family=Michroma&display=swap"
+      rel="stylesheet"
+    />
     <link rel="stylesheet" href="dashboard.css" />
   </head>
   <body>
+    <div class="aurora" aria-hidden="true"></div>
+
     <header class="topbar" role="banner">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true">⬢</span>
-        <span class="brand-name">HAWCX</span>
-        <span class="brand-tag">AGENT · DASHBOARD</span>
+        <img class="brand-mark" src="logo-blue-32.png" alt="Hawcx" />
+        <span class="brand-tag" aria-hidden="true">Agent · Dashboard</span>
       </div>
       <div class="topbar-meta" aria-live="polite">
-        <span id="topbar-version">v—</span>
-        <span class="dot" aria-hidden="true">·</span>
-        <span id="topbar-bind">—</span>
-        <span class="dot" aria-hidden="true">·</span>
-        <span id="topbar-tpm" class="pill">TPM —</span>
+        <span class="meta-pair"><span class="meta-key">build</span><span class="meta-val" id="topbar-version">v—</span></span>
+        <span class="meta-pair"><span class="meta-key">port</span><span class="meta-val" id="topbar-bind">—</span></span>
+        <span class="meta-pair"><span id="topbar-tpm" class="live">TPM —</span></span>
       </div>
     </header>
 
-    <nav class="tabs" role="tablist" aria-label="Dashboard tabs">
+    <div class="tabs" role="tablist" aria-label="Dashboard tabs">
       <button role="tab" id="tab-status" aria-selected="true" aria-controls="panel-status" data-target="status">
-        <span class="num">01</span> Status
+        <span class="num">01</span>
+        <span class="lbl">Status</span>
       </button>
-      <button role="tab" id="tab-accounts" aria-selected="false" aria-controls="panel-accounts" data-target="accounts">
-        <span class="num">02</span> Accounts
+      <button role="tab" id="tab-activity" aria-selected="false" aria-controls="panel-activity" data-target="activity">
+        <span class="num">02</span>
+        <span class="lbl">Activity</span>
       </button>
-      <button role="tab" id="tab-logs" aria-selected="false" aria-controls="panel-logs" data-target="logs">
-        <span class="num">03</span> Logs
+      <button role="tab" id="tab-settings" aria-selected="false" aria-controls="panel-settings" data-target="settings">
+        <span class="num">03</span>
+        <span class="lbl">Settings</span>
       </button>
-      <button role="tab" id="tab-diagnostics" aria-selected="false" aria-controls="panel-diagnostics" data-target="diagnostics">
-        <span class="num">04</span> Diagnostics
+      <button role="tab" id="tab-engineering" aria-selected="false" aria-controls="panel-engineering" data-target="engineering">
+        <span class="num">04</span>
+        <span class="lbl">Engineering</span>
       </button>
-    </nav>
+    </div>
 
     <main class="panels">
-      <!-- ============== STATUS ============== -->
+      <!-- ============== 01 STATUS (preconditions + accounts) ============== -->
       <section id="panel-status" role="tabpanel" aria-labelledby="tab-status" data-tab="status" class="active">
+        <header class="page-header">
+          <p class="eyebrow">Status</p>
+          <h1 class="page-title">Everything is working.</h1>
+          <p class="page-lead">
+            Your sign-ins on this device are protected by Windows Hello and the
+            TPM chip on this machine. The summary below shows the three checks
+            that gate every sign-in, and the Hawcx accounts saved on this PC.
+          </p>
+        </header>
+
         <div id="tpm-banner" class="banner banner-warn" hidden>
-          <strong>TPM unavailable.</strong>
-          New enrollments will fail with <code>502 TPM_REQUIRED</code>.
-          Existing A.3.1 records continue to work at challenge time.
+          <strong>TPM unavailable on this machine.</strong>
+          <span>Existing sign-ins keep working, but you can't add a new one until the TPM is back.</span>
         </div>
 
-        <div class="cards" role="list">
-          <article class="card precondition" role="listitem">
-            <header><span class="num">I</span> Windows user unlocked</header>
-            <p class="status" id="precond-i">READY</p>
-            <p class="explain">Agent reachable on its loopback port — proves the OS-user session is active.</p>
-          </article>
-          <article class="card precondition" role="listitem">
-            <header><span class="num">II</span> Hello passed</header>
-            <p class="status" id="precond-ii">—</p>
-            <p class="explain"><span id="precond-ii-detail">awaiting first reading…</span></p>
-          </article>
-          <article class="card precondition" role="listitem">
-            <header><span class="num">III</span> TPM key non-extractable</header>
-            <p class="status" id="precond-iii">—</p>
-            <p class="explain"><span id="precond-iii-detail">awaiting first reading…</span></p>
-          </article>
+        <ol class="checks">
+          <li class="check" id="check-i">
+            <span class="check-mark">I</span>
+            <div class="check-body">
+              <p class="check-status" id="precond-i">Ready</p>
+              <p class="check-title">Your Windows session is unlocked.</p>
+              <p class="check-detail">If someone else logs into Windows on this PC, they cannot read your sign-ins.</p>
+            </div>
+          </li>
+          <li class="check" id="check-ii">
+            <span class="check-mark">II</span>
+            <div class="check-body">
+              <p class="check-status" id="precond-ii">—</p>
+              <p class="check-title">Windows Hello has confirmed it's you.</p>
+              <p class="check-detail" id="precond-ii-detail">awaiting first reading…</p>
+            </div>
+          </li>
+          <li class="check" id="check-iii">
+            <span class="check-mark">III</span>
+            <div class="check-body">
+              <p class="check-status" id="precond-iii">—</p>
+              <p class="check-title">The signing key is bound to this PC's TPM chip.</p>
+              <p class="check-detail" id="precond-iii-detail">awaiting first reading…</p>
+            </div>
+          </li>
+        </ol>
+
+        <h3 class="section-title">Saved sign-ins on this PC</h3>
+        <p class="muted section-lead">
+          Each row is a Hawcx account confirmed with Windows Hello on this
+          Windows user. Removing one only deletes the local shortcut — the
+          server-side trust survives until revoked from the admin console.
+        </p>
+        <div class="toolbar">
+          <input id="accounts-search" type="search" placeholder="Filter by email…" aria-label="Filter accounts by email" />
+          <span id="accounts-count" class="muted">— accounts</span>
         </div>
+        <table class="accounts-table" aria-label="Enrolled Hawcx accounts">
+          <thead>
+            <tr>
+              <th scope="col">Email</th>
+              <th scope="col">Tenant</th>
+              <th scope="col">Last used</th>
+              <th scope="col">Added</th>
+              <th scope="col" class="actions-col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="accounts-tbody">
+            <tr><td colspan="5" class="muted center">loading…</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <!-- ============== 02 ACTIVITY (recent + full log + diagnostics) ============== -->
+      <section id="panel-activity" role="tabpanel" aria-labelledby="tab-activity" data-tab="activity">
+        <header class="page-header">
+          <p class="eyebrow">Activity</p>
+          <h1 class="page-title">A record of what the agent has done lately.</h1>
+          <p class="page-lead">
+            Every sign-in attempt, Hello prompt, and TPM operation is recorded
+            here. Filter by level if there's noise, or open the underlying log
+            file in Explorer to share with support.
+          </p>
+        </header>
+
+        <h3 class="section-title">Recent</h3>
+        <pre id="status-events" class="log-pane mini" aria-live="polite" aria-atomic="false">loading…</pre>
+
+        <h3 class="section-title">Full log</h3>
+        <div class="toolbar">
+          <input id="logs-search" type="search" placeholder="Filter…" aria-label="Filter log lines" />
+          <fieldset class="level-filters">
+            <legend class="muted">levels</legend>
+            <label><input type="checkbox" data-level="ERROR" checked /><span>Error</span></label>
+            <label><input type="checkbox" data-level="WARN" checked /><span>Warning</span></label>
+            <label><input type="checkbox" data-level="INFO" checked /><span>Info</span></label>
+            <label><input type="checkbox" data-level="DEBUG" /><span>Debug</span></label>
+            <label><input type="checkbox" data-level="TRACE" /><span>Trace</span></label>
+          </fieldset>
+          <button type="button" id="logs-reveal" class="ghost">Open in Explorer</button>
+        </div>
+        <pre id="logs-pane" class="log-pane" aria-live="polite" aria-atomic="false">loading…</pre>
+
+        <h3 class="section-title">Diagnostics bundle</h3>
+        <p class="muted section-lead">
+          Redacted ops bundle, paste-ready for support tickets. Emails are
+          SHA-256-hashed (12 hex chars); config_id is truncated to first 8
+          chars. No private keys or signature bytes are included.
+        </p>
+        <div class="toolbar">
+          <button type="button" id="diag-rebuild">Rebuild</button>
+          <button type="button" id="diag-copy" class="primary">Copy to clipboard</button>
+        </div>
+        <pre id="diag-bundle" class="log-pane" aria-live="polite">loading…</pre>
+      </section>
+
+      <!-- ============== 03 SETTINGS ============== -->
+      <section id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" data-tab="settings">
+        <header class="page-header">
+          <p class="eyebrow">Settings</p>
+          <h1 class="page-title">Tune how often you have to prove it's you.</h1>
+          <p class="page-lead">
+            Each control below is a tradeoff between convenience and how
+            quickly an idle session forgets you. Changes take effect
+            immediately — no restart needed.
+          </p>
+        </header>
+
+        <form id="settings-form" class="settings">
+          <article class="setting">
+            <header>
+              <h2 class="setting-title">Idle auto-lock</h2>
+              <p class="setting-detail">
+                If you walk away from this dashboard window without using it
+                for this long, the agent locks itself and the next interaction
+                requires a fresh Windows Hello.
+              </p>
+            </header>
+            <div class="setting-control">
+              <label class="select-wrap">
+                <select id="set-idle-min" aria-label="Idle auto-lock minutes">
+                  <option value="1">1 minute</option>
+                  <option value="5" selected>5 minutes</option>
+                  <option value="10">10 minutes</option>
+                  <option value="15">15 minutes</option>
+                  <option value="30">30 minutes</option>
+                </select>
+              </label>
+            </div>
+          </article>
+
+          <article class="setting">
+            <header>
+              <h2 class="setting-title">Skip Hello if I just used it</h2>
+              <p class="setting-detail">
+                Right after a successful Hello prompt, the agent can skip
+                re-prompting for a short window. Set how long that window
+                lasts. Pick <em>Off</em> to require Hello on every operation.
+              </p>
+            </header>
+            <div class="setting-control">
+              <label class="select-wrap">
+                <select id="set-hello-ttl" aria-label="Hello presence cache duration">
+                  <option value="0">Off (always prompt)</option>
+                  <option value="30">30 seconds</option>
+                  <option value="60" selected>1 minute</option>
+                  <option value="120">2 minutes</option>
+                  <option value="300">5 minutes</option>
+                  <option value="600">10 minutes</option>
+                </select>
+              </label>
+            </div>
+          </article>
+
+          <article class="setting">
+            <header>
+              <h2 class="setting-title">When the skip window applies</h2>
+              <p class="setting-detail">
+                Whether one Hello prompt covers all your accounts or only the
+                specific account you just verified.
+              </p>
+            </header>
+            <div class="setting-control">
+              <fieldset class="radio-group" aria-label="Presence scope">
+                <label class="radio">
+                  <input type="radio" name="set-presence-scope" value="per-account" checked />
+                  <span class="radio-title">Per account</span>
+                  <span class="radio-detail">Hello for alice doesn't satisfy a sign-in for bob (recommended).</span>
+                </label>
+                <label class="radio">
+                  <input type="radio" name="set-presence-scope" value="universal" />
+                  <span class="radio-title">Shared across accounts</span>
+                  <span class="radio-detail">One Hello covers every account on this Windows user.</span>
+                </label>
+                <label class="radio">
+                  <input type="radio" name="set-presence-scope" value="disabled" />
+                  <span class="radio-title">Off</span>
+                  <span class="radio-detail">Same as setting the skip window to Off.</span>
+                </label>
+              </fieldset>
+            </div>
+          </article>
+
+          <div class="setting-actions">
+            <span id="set-status" class="muted setting-status" aria-live="polite"></span>
+            <button type="button" id="set-reset" class="ghost">Reset to defaults</button>
+            <button type="submit" id="set-save" class="primary">Save changes</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- ============== 04 ENGINEERING ============== -->
+      <section id="panel-engineering" role="tabpanel" aria-labelledby="tab-engineering" data-tab="engineering">
+        <header class="page-header">
+          <p class="eyebrow">Engineering</p>
+          <h1 class="page-title">The proofs and probes for security review.</h1>
+          <p class="page-lead">
+            This tab is the technical surface — algorithm constants and
+            attacker-scenario probes. Safe to share with your security team.
+          </p>
+        </header>
 
         <blockquote class="claim">
-          “A signing operation against a Hawcx-issued challenge is impossible without
-          (a) the original Windows user account being unlocked, (b) the enrolled human
-          passing Windows Hello, and (c) the TPM physically present on this machine.
-          Removing the laptop's disk doesn't help; running as a different Windows user
-          doesn't help; phishing doesn't help.”
+          “A signing operation against a Hawcx-issued challenge is impossible
+          without (a) the original Windows user account being unlocked, (b)
+          the enrolled human passing Windows Hello, and (c) the TPM physically
+          present on this machine. Removing the laptop's disk doesn't help;
+          running as a different Windows user doesn't help; phishing doesn't
+          help.”
           <cite>— SECURITY-ARCHITECTURE.md §1</cite>
         </blockquote>
 
+        <h3 class="section-title">Algorithm constants</h3>
         <ul class="constants" id="constants-strip" aria-label="Algorithm constants">
           <li><span class="key">profile</span><span class="val" id="c-profile">—</span></li>
           <li><span class="key">kdf</span><span class="val" id="c-kdf">—</span></li>
@@ -83,66 +287,11 @@
           <li><span class="key">split</span><span class="val" id="c-split">—</span></li>
         </ul>
 
-        <h3 class="section-title">Recent events</h3>
-        <pre id="status-events" class="log-pane mini" aria-live="polite" aria-atomic="false">loading…</pre>
-      </section>
-
-      <!-- ============== ACCOUNTS ============== -->
-      <section id="panel-accounts" role="tabpanel" aria-labelledby="tab-accounts" data-tab="accounts">
-        <div class="toolbar">
-          <input id="accounts-search" type="search" placeholder="Filter by email…" aria-label="Filter accounts by email" />
-          <span id="accounts-count" class="muted">— accounts</span>
-        </div>
-        <table class="accounts-table" aria-label="Enrolled Hawcx accounts">
-          <thead>
-            <tr>
-              <th scope="col">Email</th>
-              <th scope="col">Tenant</th>
-              <th scope="col">Phase</th>
-              <th scope="col">Last used</th>
-              <th scope="col">Enrolled</th>
-              <th scope="col" class="actions-col">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="accounts-tbody">
-            <tr><td colspan="6" class="muted center">loading…</td></tr>
-          </tbody>
-        </table>
-      </section>
-
-      <!-- ============== LOGS ============== -->
-      <section id="panel-logs" role="tabpanel" aria-labelledby="tab-logs" data-tab="logs">
-        <div class="toolbar">
-          <input id="logs-search" type="search" placeholder="Filter…" aria-label="Filter log lines" />
-          <span class="muted">level:</span>
-          <label><input type="checkbox" data-level="ERROR" checked /> ERROR</label>
-          <label><input type="checkbox" data-level="WARN" checked /> WARN</label>
-          <label><input type="checkbox" data-level="INFO" checked /> INFO</label>
-          <label><input type="checkbox" data-level="DEBUG" /> DEBUG</label>
-          <label><input type="checkbox" data-level="TRACE" /> TRACE</label>
-          <button type="button" id="logs-reveal" class="ghost">Reveal in Explorer</button>
-        </div>
-        <pre id="logs-pane" class="log-pane" aria-live="polite" aria-atomic="false">loading…</pre>
-      </section>
-
-      <!-- ============== DIAGNOSTICS + TRY-TO-BREAK-IT ============== -->
-      <section id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" data-tab="diagnostics">
-        <h3 class="section-title">Diagnostics bundle</h3>
-        <p class="muted">
-          Redacted ops bundle, paste-ready for support tickets. Emails are SHA-256-hashed
-          (12 hex chars); config_id is truncated to first 8 chars. No private keys or
-          signature bytes are included.
-        </p>
-        <div class="toolbar">
-          <button type="button" id="diag-rebuild">Rebuild</button>
-          <button type="button" id="diag-copy" class="primary">Copy to clipboard</button>
-        </div>
-        <pre id="diag-bundle" class="log-pane" aria-live="polite">loading…</pre>
-
         <h3 class="section-title">Try to break it</h3>
         <p class="muted">
-          Each row maps to a SECURITY-ARCHITECTURE.md §7 attacker scenario. Click the
-          probe to see the live result; the expected outcome is the row's whole point.
+          Each row maps to a SECURITY-ARCHITECTURE.md §7 attacker scenario.
+          Click the probe to see the live result; the expected outcome is the
+          row's whole point.
         </p>
         <table class="probes" aria-label="Attacker-scenario probes">
           <thead>
