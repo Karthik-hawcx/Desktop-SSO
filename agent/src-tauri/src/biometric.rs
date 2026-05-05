@@ -64,20 +64,28 @@ pub fn clear_presence_cache() {
 /// Record that Hello fired through a non-`verify_user_presence` path —
 /// specifically, when `TpmKeyStore` triggers Hello implicitly during
 /// wrap-key derivation (`KeyCredentialManager::request_signature`). The
-/// keystore op succeeding implies Hello passed; we record `now()` so the
-/// presence cache reflects it and `/v1/health` can surface
-/// `last_hello_age_seconds` correctly.
+/// keystore op succeeding implies Hello passed; we record `now()` so
+/// `/v1/health` can surface `last_hello_age_seconds` correctly.
 ///
 /// Caller should invoke this *after* the keystore op returns Ok and only
 /// when `KeyStore::is_hello_gated()` is true (i.e. Hello fired implicitly,
 /// not via the explicit `verify_user_presence_for` path which already
 /// records on success).
 ///
-/// No-op when caching is disabled (TTL=0 or scope=Disabled).
+/// **Observability-only:** this function is intentionally decoupled from
+/// the caching gate. It records timestamps unconditionally — even when
+/// `caching_active(...)` is false (TTL=0 or scope=Disabled) — so
+/// `/v1/health` reflects "Hello fired N seconds ago" regardless of
+/// whether the cache is being consulted as a Hello-skip gate. The actual
+/// gate (cache lookup that bypasses Hello) lives in
+/// `verify_user_presence_inner` and stays scope-aware via `cache_key()`.
 pub fn note_presence_for(config_id: &str, email: &str) {
-    let Some(key) = cache_key(Some((config_id, email))) else {
-        return;
-    };
+    // Always build a key; ignore scope here. Under PerAccount/Universal
+    // we record under the per-account composite so a subsequent gated
+    // lookup with the same (cfg, email) can still hit. Under Disabled,
+    // gated lookups skip the cache anyway, so the recorded entry is
+    // observability-only and never short-circuits a Hello prompt.
+    let key = format!("{config_id}|{email}");
     if let Ok(mut g) = PRESENCE_CACHE.lock() {
         g.insert(key, Instant::now());
     }
@@ -86,9 +94,15 @@ pub fn note_presence_for(config_id: &str, email: &str) {
 /// Returns Some(seconds_since_last_hello) for the most-recent valid cache
 /// entry across any account, else None. Used by the tray "Show status"
 /// toast and `/v1/health`. The TTL window is whatever the operator
-/// configured (default 60s). When caching is disabled, always returns
-/// None — the cache is empty by construction, so callers can't infer
-/// "Hello recently passed" from an absence here.
+/// configured (default 60s).
+///
+/// Returns the most recent Hello regardless of caching mode (the cache
+/// walk is observability, not the gate). `note_presence_for` records
+/// timestamps unconditionally so this surface keeps working even when
+/// the operator has set TTL=0 or scope=Disabled — those settings mean
+/// "every gated call re-prompts," not "hide the timestamp from health."
+/// The Hello-skip gate itself lives in `verify_user_presence_inner` and
+/// remains scope-aware via `cache_key()`.
 pub fn last_presence_seconds() -> Option<u64> {
     let g = PRESENCE_CACHE.lock().ok()?;
     let ttl = presence_ttl();

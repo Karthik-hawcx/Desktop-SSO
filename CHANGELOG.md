@@ -10,6 +10,21 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
+### Changed
+- **Bumped tauri 2.10.3 → 2.11.0** via `cargo update -p tauri` to drop the vulnerable transitive `rand 0.7.3` chain (Dependabot GHSA-cq8v-f236-94qc — "Rand is unsound with a custom logger using rand::rng"; vuln range `>= 0.7.0, < 0.8.6`). The `tauri = "2"` selector in `Cargo.toml` already permitted the bump — no manifest edit needed; lockfile only. Side effect: also dropped the `kuchikiki / selectors / phf 0.8.x / rand_chacha 0.2.x / getrandom 0.1.x / rand_hc / rand_pcg / servo_arc / string_cache 0.7` legacy chain along with co-bumping `tauri-build` 2.6.0, `tauri-runtime` 2.11.0, `tauri-runtime-wry` 2.11.0, `wry` 0.55.1, `tao` 0.35.2, `tray-icon` 0.23.1.
+- **Decoupled Hello-fire observability from the presence-cache gate** in `biometric.rs`. Pre-cleanup, both `note_presence_for` (the recording call from implicit Hellos via `TpmKeyStore` wrap-key derivation) and `last_presence_seconds` (the read call from `/v1/health` and the dashboard Status check) early-returned when `caching_active` was false (TTL=0 or scope=Disabled). The result was that a user picking "Off" in Settings would see Status check II read "Awaiting first reading…" forever, even right after a successful Hello. Fixed: `note_presence_for` now records timestamps unconditionally (it's pure observability per commit `f3645d8`), and the consult path (`verify_user_presence_inner` via `cache_key() == None`) is the only place that honors the cache-off invariant.
+- **Stale 60s / 5-min hardcoded references in code comments and CLAUDE.md refreshed.** `main.rs::open_dashboard` doc now says "configured presence TTL (default 60s, see settings.rs)" with a `(under PerAccount scope; Universal scope collapses both keys)` qualifier on the cross-key claim; `install_dashboard_idle_watchdog` comment rewritten so the 10-min Rust backstop is correctly framed as covering the default JS 5 min AND clamping unbounded user idle picks (no longer claims "JS primary"). `CLAUDE.md` "Presence cache" section title bumped from "60-second TTL, per-account scoping" → "configurable TTL + scope (default 60s, per-account)"; the "Future configurability (not yet implemented)" subsection deleted (the future is now); replaced with a "How to change them" pointer to the dashboard's Settings tab.
+- **`refreshAccounts` error-row colspan** corrected from `colspan="6"` to `colspan="5"` — the Phase column was dropped in PR #16's redesign so the load-failure row was overflowing the table. Belt-and-suspenders on the post-#16 review's cosmetic finding.
+
+### Documentation
+- CHANGELOG roll-forward per the post-merge convention. PRs #15 + #16 work moved out of `[Unreleased]` into dated phase headings (`Phase A.5 — Hello-gated dashboard window — 2026-05-04`, `Phase A.5.1 — dashboard productionization + Settings tab — 2026-05-05`).
+
+---
+
+## Phase A.5.1 — dashboard productionization + Settings tab — 2026-05-05
+
+PR #16 merge content (rolled out of `[Unreleased]` per the doc-discipline rule). Customer-friendly redesign of the dashboard, runtime-configurable presence cache and idle auto-lock via a new Settings tab, and the prevent-exit fix that keeps the tray alive when the dashboard window closes.
+
 ### Added
 - **Customer-friendly dashboard redesign + new Settings tab.** Wholesale visual rewrite of the dashboard (`agent/ui/dashboard/{index.html,dashboard.css,dashboard.js}`) using the canonical demo-app `DESIGN.md` tokens — dark-first surface scale (`bg-page`/`bg-chrome`/`bg-surface`/`bg-raised`), brand-blue (`#147FFD`) accents with `--hawcx-blue-600` for primary CTAs (white-on-blue clears AA body), Radio Canada Big for display headings, Geist for body, Geist Mono for data, Michroma for the wordmark lockup, hairline-only depth (no shadows), and the canonical 480px aurora glow as the one decorative flourish. Brand mark uses the actual `logo-blue-32.png` (copied to `agent/ui/dashboard/`) instead of a generic Unicode hexagon. The agent's surface and the demo's surface now read as one product. Tab structure restructured 4 → 5: Status / Accounts / Activity / **Settings (new)** / **Engineering** (debug content moved here — claim blockquote, algorithm constants strip, diagnostics bundle, "Try to break it" probes). Customer-facing tabs (Status / Accounts / Activity) now lead with plain-English `<h1>` + lead paragraph instead of jumping into status pills.
 - **Runtime-configurable Hello presence cache.** New `agent/src-tauri/src/settings.rs` module persists agent settings to `%APPDATA%\Hawcx\agent\settings.json`. Two operator-tunable knobs surfaced in the Settings tab:
@@ -32,6 +47,15 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 - **Module comment refreshed** to (a) acknowledge that the "60s TTL" mention is now the default of an operator-configurable knob and (b) call out that `dashboard_set_settings` re-gates explicitly because it doesn't naturally hit the keystore.
 - **`refreshAccounts` error-row colspan** corrected from `colspan="6"` to `colspan="5"` — the Phase column was dropped in this PR's redesign so the load-failure path was overflowing the table.
 - **README.md** "Hello-gated dashboard window" subsection refreshed: was still claiming five tabs (Status / Accounts / Activity / Settings / Engineering) and a hardcoded `5-min JS timer` for idle auto-lock; updated to the merged 4-tab structure (Status absorbs Accounts) and the 1–30 min user-configurable idle. Preconditions ASCII art's `(60s TTL)` annotation now reads `(configurable TTL — default 60s)`.
+
+### Merged via
+- PR #16 (`6b17ad4`)
+
+---
+
+## Phase A.5 — Hello-gated dashboard window — 2026-05-04
+
+PR #15 merge content (rolled out of `[Unreleased]` per the doc-discipline rule). Introduces the Hello-gated dashboard window behind a feature flag, with two-layer IPC auth, idle auto-lock, an additive `tpm_key_handle_name` schema field, and 11 new Tauri commands. Adds an implicit-Hello presence-cache update so `/v1/health::last_hello_age_seconds` reflects all Hello fires, plus tray entries for opening the log file and copying a redacted diagnostics bundle to the clipboard.
 
 ### Added
 - **Hello-gated dashboard window.** Behind `HAWCX_AGENT_DASHBOARD_ENABLED=1` (PR-1 dark merge — default off; PR-2 will flip the default). Tray gains an "Open dashboard… (requires Hello)" entry; clicking it fires `biometric::verify_user_presence`, then opens a Tauri webview window with four tabs: **Status** (live `/v1/health` poll, three preconditions cards mirroring the demo, §1 verbatim quote, §12 algorithm-constants strip, recent-events tail), **Accounts** (full table with phase pills A.3.1/A.4 derived from the new `tpm_key_handle_name` field, per-row Forget + Probe Meta), **Logs** (search + level filter + auto-scroll + reveal-in-Explorer), **Diagnostics** (rebuild + copy bundle, plus a "Try to break it" table mapping each `SECURITY-ARCHITECTURE.md §7` attacker scenario to a probe button with live ✓/✗ result). Closes the §7.3 unattended-laptop posture: yesterday anyone could right-click → see accounts; now they need a biometric click first.
@@ -69,6 +93,9 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 - **Pre-PR-15 A.4 records mis-classified as A.3.1.** `KeyStore::touch_last_used` gains a `tpm_key_handle_name: Option<&str>` parameter; `challenge_handler` passes the wrapped record's value; `TpmKeyStore` opportunistically backfills empty `.meta` sidecars on the next sign-in. Records sign in once after upgrade and the phase pill renders correctly afterward.
 - **`dashboard_lock_and_hide` now clears the wrap-key cache.** Previously only cleared the presence cache (60s TTL), leaving the 5-minute `tpm::wrap_cache` entries live. After idle-hide a Forget op could skip its Hello prompt because the wrap key was still cached — full reset now matches `lock_now` and the tray's Lock-now action.
 - **Idle blur watchdog re-arms on focus regain + window destroy.** Previous version only handled `Focused(false)`; the comment claimed "Re-arm on any `Focused(true)` event" but no `else` branch existed. Stale 10-min timers were stacking up across blur/focus cycles, periodically nuking the presence cache mid-session. Both `Focused(true)` and `Destroyed` now bump the generation counter, invalidating any pending watchdog task.
+
+### Merged via
+- PR #15 (`520de2e`)
 
 ---
 

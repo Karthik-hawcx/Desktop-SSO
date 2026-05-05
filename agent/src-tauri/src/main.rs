@@ -640,8 +640,11 @@ fn handle_menu_event(app: &AppHandle, state: &state::AppState, id: &str) {
 /// Open (or focus) the Hello-gated dashboard window. The Hello prompt
 /// always fires on first open per session — `verify_user_presence`
 /// uses the universal cache key, separate from per-account caches, so
-/// a recent sign-in for `(config_id, email)` does NOT satisfy this gate.
-/// Subsequent opens within the 60s presence TTL skip the prompt.
+/// a recent sign-in for `(config_id, email)` does NOT satisfy this gate
+/// (under PerAccount scope; Universal scope collapses both keys, so a
+/// recent per-account Hello will satisfy the dashboard gate too).
+/// Subsequent opens within the configured presence TTL (default 60s,
+/// see settings.rs) skip the prompt.
 async fn open_dashboard(app: &AppHandle) -> Result<(), String> {
     use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -670,11 +673,12 @@ async fn open_dashboard(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| format!("Window build failed: {e}"))?;
 
     // Defense-in-depth idle watchdog. The JS side has the primary
-    // 5-min timer + the dashboard_lock_and_hide IPC; if the JS bundle
-    // ever stalls (devtools-paused, infinite loop, etc.) the Rust side
-    // also clears the presence cache when the window has been blurred
-    // for long enough — 10 min, deliberately longer than the JS's 5 min
-    // so the JS path is the primary lock-out mechanism in practice.
+    // user-configurable timer (1-30 min via Settings) + the
+    // dashboard_lock_and_hide IPC; if the JS bundle ever stalls
+    // (devtools-paused, infinite loop, etc.) the Rust side also clears
+    // the presence cache when the window has been blurred for long
+    // enough — see install_dashboard_idle_watchdog for the chosen
+    // backstop value and rationale. Whichever fires first wins.
     install_dashboard_idle_watchdog(&window);
 
     info!("Dashboard window opened (Hello passed)");
@@ -691,7 +695,10 @@ fn install_dashboard_idle_watchdog(window: &tauri::WebviewWindow) {
     use std::time::Duration;
     use tauri::{Manager, WindowEvent};
 
-    /// 10 minutes — see open_dashboard's idle-watchdog comment.
+    /// 10 minutes. The JS-side timer is user-configurable (1-30 min via
+    /// Settings); 10 min is the chosen Rust backstop because it covers
+    /// the default JS setting (5 min) AND clamps unbounded idle if the
+    /// user picks a longer JS timeout. Whichever fires first wins.
     const DASHBOARD_BLUR_LOCKOUT_SECS: u64 = 10 * 60;
 
     // Generation counter: each blur event increments the counter and

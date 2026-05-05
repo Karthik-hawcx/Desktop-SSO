@@ -100,17 +100,25 @@ defensible but adds friction; for personal devices it's overkill.
 
 ---
 
-## Presence cache: 60-second TTL, per-account scoping
+## Presence cache: configurable TTL + scope (default 60s, per-account)
 
 `biometric.rs` keeps a `HashMap<String, Instant>` keyed on
 `"{config_id}|{email}"`, with a sentinel `__universal__` key for callers
 that have no account context yet (e.g. the very first email-entry step,
 or `verify_user_presence(reason)` callers).
 
-**Current values (hard-coded):**
+**Defaults (operator-tunable via the dashboard's Settings tab; persisted
+to `%APPDATA%\Hawcx\agent\settings.json`):**
 
-- `PRESENCE_TTL = 60s`
-- Scoping: per-account (`(config_id, email)` pair)
+- `presence_ttl_secs`: 60 (default; `0` = always prompt; max 3600)
+- `presence_scope`: `per-account` (default; `universal` = one Hello
+  satisfies all accounts on this Windows user; `disabled` = no caching,
+  every gated call re-prompts)
+
+**How to change them:** open the dashboard tray entry → Settings tab →
+"Skip Hello if I just used it" (TTL) and "When the skip window applies"
+(scope). Save persists to `settings.json` and clears both presence +
+wrap-key caches.
 
 **Why per-account:** even with per-Windows-user OS isolation, the agent
 serves *multiple Hawcx accounts* under one Windows user (work + personal,
@@ -126,31 +134,6 @@ back-to-back operations (picker click → fail → picker click again).
 presence guarantee. 60s covers the practical retry window (user clicks,
 gets prompted, clicks again or hits a transient error) without letting
 an unattended desktop coast on a stale assertion.
-
-### Future configurability (not yet implemented)
-
-Both the TTL and the scoping mode should become operator-configurable
-when this graduates from POC to product:
-
-| Knob | Source | Values |
-|---|---|---|
-| `presence_ttl_seconds` | env var or config file | integer; `0` = always prompt; default 60 |
-| `presence_scope` | env var or config file | `per-account` (default), `per-device` (universal), `disabled` (every call prompts) |
-
-Sketch of the change:
-
-- Replace the `const PRESENCE_TTL` with a `OnceLock<Duration>` populated
-  from `HAWCX_PRESENCE_TTL_SECONDS` (or config) at startup.
-- `cache_key()` already takes `Option<(&str, &str)>`; route the choice
-  through a `PresenceScope` enum read once at startup. `per-device` mode
-  forces every call to use `__universal__` regardless of what the caller
-  passed.
-- Surface the resolved values via `/v1/health` so the SDK wrapper can log
-  them and the demo's telemetry chip can show them.
-
-This is purely additive — no caller signature changes — so it's deferred
-until a real deployment asks for it. Until then the values above are the
-defaults.
 
 ---
 
