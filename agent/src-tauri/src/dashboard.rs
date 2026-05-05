@@ -23,7 +23,7 @@
 // wrap-key derivation; dashboard_set_settings calls verify_user_presence
 // explicitly because settings writes don't naturally hit the keystore).
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tauri::Window;
 
 use crate::biometric;
@@ -228,16 +228,18 @@ pub async fn dashboard_get_settings(window: Window) -> Result<AgentSettings, Str
     Ok(settings::current())
 }
 
-#[derive(Deserialize)]
-pub struct SetSettingsArgs {
-    pub presence_ttl_secs: u64,
-    pub presence_scope: settings::PresenceScope,
-}
-
+/// Flat-args IPC contract — Tauri 2 maps top-level JS keys to Rust
+/// parameters by name (snake_case ↔ camelCase auto-translation). Keeps
+/// the wire shape consistent with `dashboard_forget_account` (which
+/// takes `config_id` + `email` as flat parameters). The previous
+/// `args: SetSettingsArgs` wrapper required the JS caller to send
+/// `{ args: { presence_ttl_secs, presence_scope } }` and any future
+/// rename of the wrapper parameter would silently break the IPC.
 #[tauri::command]
 pub async fn dashboard_set_settings(
     window: Window,
-    args: SetSettingsArgs,
+    presence_ttl_secs: u64,
+    presence_scope: settings::PresenceScope,
 ) -> Result<AgentSettings, String> {
     require_dashboard_window(&window)?;
     // Re-gate per-call. Settings writes change the auth posture itself
@@ -251,8 +253,8 @@ pub async fn dashboard_set_settings(
         .await
         .map_err(|e| format!("Hello declined: {e}"))?;
     let new = AgentSettings {
-        presence_ttl_secs: args.presence_ttl_secs,
-        presence_scope: args.presence_scope,
+        presence_ttl_secs,
+        presence_scope,
     };
     let canonical = settings::save(new).map_err(|e| e.to_string())?;
     // Reset the cache so the new TTL/scope is the only signal in play.

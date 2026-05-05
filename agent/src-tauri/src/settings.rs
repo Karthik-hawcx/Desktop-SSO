@@ -131,6 +131,16 @@ pub fn current() -> AgentSettings {
 /// Validate, then persist new settings to disk and update the in-memory
 /// snapshot. Returns the canonicalized settings (clamped values, etc.)
 /// so the caller can echo the effective state.
+///
+/// Crash-safe via temp-file + rename. `fs::write` to the canonical path
+/// directly would leave a truncated file on a crash mid-write — next
+/// boot's parser would silently fall back to defaults and the
+/// operator's intentional TTL/scope choice would be lost. Writing to
+/// `settings.json.tmp` first and atomically renaming on top of the old
+/// file means a crash either keeps the old file intact OR commits the
+/// new one whole. Settings are documented as an ergonomics layer, not
+/// a security boundary, but losing operator config on crash is a real
+/// support-ticket source — atomic write is cheap insurance.
 pub fn save(new: AgentSettings) -> Result<AgentSettings, SettingsError> {
     let canonical = canonicalize(new)?;
     let path = settings_path().ok_or(SettingsError::NoPath)?;
@@ -138,7 +148,15 @@ pub fn save(new: AgentSettings) -> Result<AgentSettings, SettingsError> {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_vec_pretty(&canonical)?;
-    fs::write(&path, &json)?;
+
+    let tmp_path = path.with_extension("json.tmp");
+    fs::write(&tmp_path, &json)?;
+    // `fs::rename` on Windows IS atomic on the same volume. Guaranteed by
+    // the OS to either succeed entirely or leave the destination
+    // unchanged. (`%APPDATA%\Hawcx\agent\` is always one volume so the
+    // same-volume invariant holds.)
+    fs::rename(&tmp_path, &path)?;
+
     if let Ok(mut g) = CURRENT.write() {
         *g = canonical.clone();
     }

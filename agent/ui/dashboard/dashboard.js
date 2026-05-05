@@ -538,18 +538,26 @@ settingsEls.form.addEventListener('submit', async (e) => {
     flashStatus('Invalid TTL', 'fail');
     return;
   }
+  // Validate idle the same way the change handler does (1..=60). Without
+  // this, a user typing 999 in the field and clicking Save would write
+  // the bad value to localStorage, then getIdleMinutes() would mask it
+  // back to the default — the persisted value would silently disagree
+  // with what the form shows on next reload.
+  const idleN = parseInt(settingsEls.idle.value, 10);
+  if (!Number.isFinite(idleN) || idleN < 1 || idleN > 60) {
+    flashStatus('Idle minutes must be 1–60', 'fail');
+    return;
+  }
   const scope = readScopeRadio();
   settingsEls.save.disabled = true;
   try {
     const canonical = await invoke('dashboard_set_settings', {
-      args: { presence_ttl_secs: ttl, presence_scope: scope },
+      presenceTtlSecs: ttl,
+      presenceScope: scope,
     });
     settingsEls.helloTtl.value = String(canonical.presence_ttl_secs);
     writeScopeRadio(canonical.presence_scope);
-    // Idle is local-only — write it now so a saved form click also commits
-    // any in-progress idle change.
-    const idleN = parseInt(settingsEls.idle.value, 10);
-    if (Number.isFinite(idleN)) setIdleMinutes(idleN);
+    setIdleMinutes(idleN);
     flashStatus('Saved · caches reset', 'ok');
   } catch (err) {
     flashStatus(`Save failed: ${err}`, 'fail');
@@ -566,10 +574,8 @@ settingsEls.reset.addEventListener('click', async () => {
   setIdleMinutes(SETTINGS_DEFAULTS.idle_minutes);
   try {
     await invoke('dashboard_set_settings', {
-      args: {
-        presence_ttl_secs: SETTINGS_DEFAULTS.presence_ttl_secs,
-        presence_scope: SETTINGS_DEFAULTS.presence_scope,
-      },
+      presenceTtlSecs: SETTINGS_DEFAULTS.presence_ttl_secs,
+      presenceScope: SETTINGS_DEFAULTS.presence_scope,
     });
     flashStatus('Defaults restored', 'ok');
   } catch (err) {
