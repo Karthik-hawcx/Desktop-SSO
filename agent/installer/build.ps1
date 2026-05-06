@@ -18,9 +18,14 @@
 #   4. Drops the resulting .msi in `agent/src-tauri/target/installer/`.
 #
 # Prerequisites:
-#   * WiX v6+ on PATH (`wix --version` succeeds). Install via:
-#       dotnet tool install --global wix
-#     which requires .NET 8 SDK or newer.
+#   * WiX v6 on PATH (`wix --version` succeeds). Install via:
+#       dotnet tool install --global wix --version 6.0.0
+#     which requires .NET 8 SDK. WiX 7 added an OSMF EULA gate so we
+#     pin to v6 explicitly.
+#   * WiX v6 firewall + util extensions (PR-7c uses fw:FirewallException
+#     + the schtasks CustomAction pattern):
+#       wix extension add --global WixToolset.Firewall.wixext/6.0.0
+#       wix extension add --global WixToolset.Util.wixext/6.0.0
 #   * MSVC build tools (the agent's `windows` crate links against link.exe
 #     from MSVC, not the GNU toolchain). Run from a VS Developer PowerShell
 #     prompt or after sourcing scripts/dev-env.ps1.
@@ -49,7 +54,9 @@ $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $InstallerDir = $ScriptDir
 $AgentRoot    = Resolve-Path (Join-Path $ScriptDir "..\src-tauri")
 $FirstrunRoot = Resolve-Path (Join-Path $ScriptDir "firstrun")
-$WxsPath      = Join-Path $InstallerDir "wix\Hawcx.wxs"
+$WxsPath              = Join-Path $InstallerDir "wix\Hawcx.wxs"
+$TaskXmlPath          = Join-Path $InstallerDir "wix\Hawcx-DesktopAgent.xml"
+$InstallTaskScriptPath = Join-Path $InstallerDir "wix\install-task.ps1"
 $OutputDir    = Join-Path $AgentRoot "target\installer"
 $MsiPath      = Join-Path $OutputDir "hawcx-agent-$Version-x64.msi"
 $AgentExe     = Join-Path $AgentRoot    "target\release\hawcx-desktop-agent.exe"
@@ -133,8 +140,12 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 & $WixExe build `
     -arch x64 `
+    -ext WixToolset.Firewall.wixext `
+    -ext WixToolset.Util.wixext `
     -d "AgentExePath=$AgentExe" `
     -d "FirstrunExePath=$FirstrunExe" `
+    -d "TaskXmlPath=$TaskXmlPath" `
+    -d "InstallTaskScriptPath=$InstallTaskScriptPath" `
     -d "ProductVersion=$Version" `
     -out $MsiPath `
     $WxsPath

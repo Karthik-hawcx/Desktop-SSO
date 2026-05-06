@@ -99,8 +99,14 @@ agent/                          Tauri 2 + Rust desktop daemon
       dashboard.js              Idle auto-lock (5min JS / 10min Rust backstop),
                                 "Try to break it" §7 panel
   installer/                    Phase A.6 PR-7 — WiX 6 MSI + firstrun helper
-    wix/Hawcx.wxs               MSI source: file install, HKLM keys,
-                                LaunchConditions, Active Setup component
+    wix/
+      Hawcx.wxs                 MSI source: file install, HKLM keys,
+                                LaunchConditions, Active Setup, Scheduled Task
+                                CustomActions, firewall exception
+      Hawcx-DesktopAgent.xml    Scheduled-Task definition (Logon trigger +
+                                EventTrigger on EventID 1000 + RestartOnFailure)
+      install-task.ps1          Helper invoked by InstallScheduledTask CA;
+                                substitutes INSTALLFOLDER and runs schtasks
     firstrun/                   `hawcx-agent-firstrun.exe` (PR-7b)
       Cargo.toml                Standalone crate (NOT a workspace member)
       src/main.rs               Per-user bootstrap: HKCU Run, FirstRunMs,
@@ -436,14 +442,17 @@ npm test                    # contract tests for /oauth2/token wire shape
 
 CI (`.github/workflows/agent-ci.yml`) runs all three on push.
 
-### MSI installer (Phase A.6 PR-7a + PR-7b)
+### MSI installer (Phase A.6 PR-7a + PR-7b + PR-7c)
 
 ```powershell
-# Prerequisites: .NET 8 SDK + WiX v6 + MSVC build tools (the `windows` crate
-# requires MSVC's link.exe; run from a VS Developer PowerShell prompt or
-# source scripts/dev-env.ps1 first — same gotcha as the main agent build).
+# Prerequisites: .NET 8 SDK + WiX v6 + WiX firewall/util extensions +
+# MSVC build tools (the `windows` crate requires MSVC's link.exe; run
+# from a VS Developer PowerShell prompt or source scripts/dev-env.ps1
+# first — same gotcha as the main agent build).
 . .\scripts\dev-env.ps1
 dotnet tool install --global wix --version 6.0.0
+wix extension add --global WixToolset.Firewall.wixext/6.0.0
+wix extension add --global WixToolset.Util.wixext/6.0.0
 
 # Build the MSI (compiles main agent + firstrun helper, then runs wix build)
 pwsh agent\installer\build.ps1 -Version 0.1.0
@@ -473,6 +482,24 @@ appends one line to `%LOCALAPPDATA%\Hawcx\agent\firstrun.log` (last 50
 entries retained). The helper is idempotent — re-invocations after
 `FirstRunMs` is set are a no-op recorded as `skipped:already-bootstrapped`
 in the audit log.
+
+**Supervision: Scheduled Task + firewall (PR-7c).** The MSI also registers
+the `Hawcx\Hawcx Desktop Agent` Scheduled Task (per spec §4.4) and a
+Defender Firewall exception for the loopback HTTPS server.
+The task has two triggers: (a) **Logon** — fires on every interactive
+user logon as a belt to the HKCU `Run` key's suspenders, ensuring the
+agent comes up even if HKCU is wiped or anti-malware strips Run keys;
+(b) **EventTrigger** subscribed to Application-log entries from source
+`Hawcx Desktop Agent` with EventID `1000` (the agent's panic-canary,
+emitted by `session_monitor`'s supervisor) — re-runs the binary after
+30s, recovering from crashes the in-process panic-supervisor couldn't
+catch. Settings: `RestartOnFailure` 3 retries / 30 minute interval; runs
+under principal `INTERACTIVE` (S-1-5-4) so the tray icon and Hello
+prompts still work. Registration uses a small PowerShell wrapper
+(`install-task.ps1`) shipped to `INSTALLFOLDER` because `schtasks
+/Create /XML` doesn't substitute MSI properties — the wrapper reads
+the bundled `Hawcx-DesktopAgent.xml`, replaces the `__INSTALL_FOLDER__`
+placeholder, writes a UTF-16 temp file, and imports via schtasks.
 
 ```powershell
 msiexec /i "agent\src-tauri\target\installer\hawcx-agent-0.1.0-x64.msi" /quiet `
@@ -526,7 +553,7 @@ gantt
 | A.4 — TPM-resident UAK | shipped | **on** | Sole enrollment path. P-256 NCrypt key, Hello-gated. `tpm_available=false` returns 502 `TPM_REQUIRED`. |
 | A.5 — multi-account picker | shipped | **on** | Tray submenu + `/v1/list_accounts` |
 | A.6 (legacy label, retired) — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
-| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24), heartbeat.json + admin policy regkeys (#26), bare WiX v6 MSI (#27), Active Setup + firstrun helper (PR-7b). Next: Scheduled Task + firewall + force-purge (PR-7c), EV signing + SLSA L3 (PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
+| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24), heartbeat.json + admin policy regkeys (#26), bare WiX v6 MSI (#27), Active Setup + firstrun helper (#28), Scheduled Task + firewall (PR-7c). Next: force-purge custom action (PR-7d), EV signing + SLSA L3 (PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
 | A.7 — IDP-side device revoke | not started | — | Would let "Forget" mean "log out everywhere" |
 
 See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.

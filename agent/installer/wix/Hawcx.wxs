@@ -28,7 +28,8 @@
   the parameterization story (AgentExePath, ProductVersion, etc.) — the
   preprocessor variables below are all supplied by `wix build -d`.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
 
   <Package
       Name="Hawcx Desktop Agent"
@@ -257,11 +258,208 @@
         </RegistryKey>
       </Component>
 
+      <!--
+        Phase A.6 PR-7c — Scheduled Task XML payload + firewall rule.
+
+        TaskXmlFile: ships the Hawcx-DesktopAgent.xml task definition as
+        an installed file. The two CustomActions below
+        (InstallScheduledTask / UninstallScheduledTask) reference this
+        path via [#HawcxAgentTaskXml] so MSI substitutes the resolved
+        path at sequence time. We don't bake the task path into the
+        agent binary itself — keeps the task definition reviewable as
+        a plain XML file and makes future task-definition tweaks land
+        as MSI upgrades, not agent-code changes.
+
+        FirewallException: explicit Defender Firewall allow-rule for
+        the agent's loopback HTTPS server (`fw:` extension namespace
+        bound at the top of this file). Loopback (127.0.0.1) is
+        ALLOWED BY DEFAULT on Windows Defender Firewall, so the rule
+        is mostly belt-and-suspenders against:
+          (a) third-party endpoint protection that overrides the
+              default-allow-loopback default,
+          (b) hardened/zero-trust corp images that have a custom
+              inbound-block policy that needs an explicit allow for
+              the agent's process to bind 127.0.0.1.
+        We use `RemoteAddress="127.0.0.1"` (loopback only) rather than
+        `Scope="localSubnet"` (RFC1918 + 127/8) so the Defender rule
+        matches the agent's bind scope exactly — the agent's socket
+        only ever binds 127.0.0.1, so allowing RFC1918 traffic
+        through the firewall would be defense-in-depth that points
+        the wrong way (broadens the firewall while the bind itself
+        still rejects external connections at the socket layer).
+        IgnoreFailure="yes" so an environment with no Defender
+        Firewall service running (rare, e.g. air-gapped test boxes)
+        doesn't fail the install.
+      -->
+      <Component Id="TaskXmlFile" Guid="7B4F2A1E-9D6C-4E3F-B8A2-5D1E4F7B9C30">
+        <File
+            Id="HawcxAgentTaskXml"
+            Name="Hawcx-DesktopAgent.xml"
+            Source="$(var.TaskXmlPath)"
+            KeyPath="yes" />
+      </Component>
+
+      <!--
+        Phase A.6 PR-7c — install-task helper script.
+
+        Bundled because the task XML uses a `__INSTALL_FOLDER__`
+        placeholder that schtasks /Create /XML does NOT substitute.
+        This PowerShell wrapper reads the XML, substitutes the
+        placeholder with the resolved INSTALLFOLDER passed on argv,
+        writes a temp UTF-16 file, and imports via schtasks. See the
+        InstallScheduledTask CustomAction below for the invocation.
+
+        Sequenced as a per-machine file (lives next to the agent in
+        Program Files) so it's accessible to the deferred-execution
+        CustomAction running as SYSTEM during install. Removed on
+        uninstall along with the rest of INSTALLFOLDER.
+      -->
+      <Component Id="InstallTaskScript" Guid="3E5C8A1F-4B2D-4F6E-9C5A-8D2F1E6B4A30">
+        <File
+            Id="HawcxInstallTaskScript"
+            Name="install-task.ps1"
+            Source="$(var.InstallTaskScriptPath)"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="FirewallRule" Guid="6C9D3F8E-2A1B-4F5C-A7E1-9B4D2C5F6A70">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Hawcx\Agent\Firewall">
+          <!--
+            Component must have a KeyPath; using a tiny registry
+            value that travels with the firewall rule's lifecycle is
+            the conventional pattern. The value itself is unused at
+            runtime — its presence is just MSI's component-tracking
+            anchor.
+          -->
+          <RegistryValue
+              Type="string"
+              Name="RuleVersion"
+              Value="1"
+              KeyPath="yes" />
+        </RegistryKey>
+        <fw:FirewallException
+            Id="HawcxLoopbackInbound"
+            Name="Hawcx Desktop Agent (Loopback)"
+            Description="Allows the Hawcx Desktop Agent to accept loopback HTTPS connections on 127.0.0.1."
+            File="HawcxDesktopAgentExe"
+            Protocol="tcp"
+            IgnoreFailure="yes"
+            Profile="all">
+          <fw:RemoteAddress Value="127.0.0.1" />
+        </fw:FirewallException>
+      </Component>
+
     </ComponentGroup>
 
     <Feature Id="ProductFeature" Title="Hawcx Desktop Agent" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
     </Feature>
+
+    <!--
+      Phase A.6 PR-7c — Scheduled Task install/uninstall via schtasks.
+
+      WiX 6's util extension does not include a TaskScheduler element
+      (the v3 util:Task element didn't migrate). The pragmatic
+      replacement is two deferred CustomActions that shell out to
+      `schtasks.exe`:
+
+        InstallScheduledTask: imports the task XML via /Create /XML.
+          Sequenced AFTER InstallFiles (the XML must exist on disk
+          first) but BEFORE InstallFinalize so any failure rolls
+          back the whole install.
+
+        UninstallScheduledTask: deletes the task via /Delete /F.
+          Sequenced BEFORE RemoveFiles (we'd otherwise lose the
+          binary the task points at, but actually schtasks /Delete
+          doesn't read the binary — sequencing is more about clean
+          ordering than dependency).
+
+      Both CAs use Execute="deferred" + Impersonate="no" so they run
+      in the SYSTEM context that the MSI execute pass uses. Deferred
+      CAs cannot read MSI properties directly — we use [#File] format
+      strings (ExecBinary path resolution) which DO get substituted
+      at sequence assembly time, giving us the install-time path
+      without needing CustomActionData plumbing.
+
+      Return="ignore" on the uninstall CA so a double-uninstall (task
+      already removed) doesn't fail. Install CA returns "check"
+      because a failed task registration is a real install failure
+      worth rolling back.
+    -->
+    <!--
+      ExeCommand for InstallScheduledTask passes `[#HawcxInstallTaskScript]`
+      (the resolved file path of install-task.ps1) as the `-File` argument,
+      then INSTALLFOLDER (sans trailing backslash) as the script's positional
+      $InstallFolder.
+
+      We pass `[INSTALLFOLDER]` UNQUOTED — INSTALLFOLDER always ends with
+      `\` per MSI convention, and a quoted `"...\"` triggers the
+      CommandLineToArgvW backslash-quote escape (one backslash before a
+      quote means literal quote, NOT closing quote), which makes the
+      script see a malformed argument with an embedded `"` and fail with
+      "Illegal characters in path". Unquoted, the argument tokenizes on
+      whitespace which the path contains (`Program Files`), so we'd lose
+      the second word.
+
+      Fix: pass `[INSTALLFOLDER]` quoted and let install-task.ps1's
+      `TrimEnd('\\','"')` strip both trailing characters defensively. The
+      script already trims `\`; we extend it to also trim `"` so the
+      quote-escape edge case is recoverable. The alternative — using an
+      MSI SetProperty action to compute a backslash-stripped INSTALLFOLDER
+      and passing that — adds two more sequence entries for marginal
+      benefit.
+    -->
+    <CustomAction
+        Id="InstallScheduledTask"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[#HawcxInstallTaskScript]&quot; &quot;[INSTALLFOLDER]&quot;"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
+    <CustomAction
+        Id="UninstallScheduledTask"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[System64Folder]schtasks.exe&quot; /Delete /TN &quot;Hawcx\Hawcx Desktop Agent&quot; /F"
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore" />
+
+    <InstallExecuteSequence>
+      <!--
+        Sequence the install CA AFTER InstallFiles so the XML is on
+        disk, and before InstallFinalize so a failure unwinds the
+        whole transaction. NOT IF Installed prevents the CA from
+        running on re-install / repair (the task will already exist
+        and /Create /F would replace it harmlessly, but skipping
+        avoids the noise in the install log).
+      -->
+      <Custom Action="InstallScheduledTask"
+              After="InstallFiles"
+              Condition="NOT Installed" />
+
+      <!--
+        Uninstall CA fires ONLY on a clean uninstall — `REMOVE="ALL"`
+        AND `NOT UPGRADINGPRODUCTCODE`. The `NOT UPGRADINGPRODUCTCODE`
+        guard is load-bearing: without it, a `MajorUpgrade
+        Schedule="afterInstallExecute"` does
+          (a) install new product (registers task)
+          (b) `RemoveExistingProducts` triggers old product uninstall,
+              which fires this CA with `REMOVE=ALL` TRUE and
+              schtasks /Delete-s the task the new install just
+              registered.
+        End state of every in-place upgrade would be: agent binary
+        present, registry populated, but Scheduled Task absent —
+        defeating the whole supervisor. With the guard, the
+        upgrade-leg uninstall skips the deletion and the new product
+        keeps its registration. Sequenced before RemoveFiles so the
+        binary is still around if schtasks ever reads it (it doesn't
+        today, but defensively safe).
+      -->
+      <Custom Action="UninstallScheduledTask"
+              Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
 
   </Package>
 

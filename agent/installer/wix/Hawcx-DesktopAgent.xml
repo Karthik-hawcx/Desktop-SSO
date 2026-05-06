@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Scheduled Task definition for the Hawcx Desktop Agent (Phase A.6 PR-7c).
+
+  Registered at MSI install time via a CustomAction that runs:
+      schtasks /Create /TN "Hawcx\Hawcx Desktop Agent" /XML <this file>
+
+  Per spec §4.4:
+    - Trigger 1: Logon — fires when ANY interactive user logs on (not
+      tied to a specific UserId). Belt-and-suspenders against HKCU Run
+      being missing (e.g. pre-PR-7b deploys, user wiped HKCU\Run, or
+      anti-malware that strips HKCU Run keys).
+    - Trigger 2: Event log subscription — fires whenever Application
+      log gets an entry from source `Hawcx Desktop Agent` with EventID
+      1000 (the agent's own crash-canary, emitted by its panic hook
+      and by session_monitor's supervisor on respawn). Action: re-run
+      the binary after 30s delay, giving any crashing process time to
+      fully wind down before respawn.
+    - Settings: RestartOnFailure with 3 retries / 30 second delay (per
+      spec §8.1: "30s delay, 3 retries within 1 hour"). Covers the
+      panic-without-canary case where the agent panics before the panic
+      hook can emit Event ID 1000.
+    - Principal: INTERACTIVE — task runs in the user's interactive
+      session (NOT session 0) so the tray icon and Hello prompts work.
+
+  Path placeholder: `__INSTALL_FOLDER__\hawcx-desktop-agent.exe` — the
+  install-time CustomAction substitutes this with the resolved
+  Program Files path before passing to schtasks /Create. Keeping it
+  as a placeholder rather than a fixed path makes this XML portable
+  across installer relocations.
+
+  Encoding: this source file is UTF-8 (the standard for git-tracked
+  text); `install-task.ps1` reads it via `Get-Content -Raw` (UTF-8 by
+  default for files with no BOM), substitutes the placeholder, and
+  writes the temp file via `Out-File -Encoding Unicode` (UTF-16 LE
+  with BOM) which is what `schtasks /Create /XML` requires — passing
+  a UTF-8 file directly to schtasks produces cryptic "task XML
+  contains invalid value in one of the properties" errors. The
+  declaration above is `encoding="UTF-8"` to match the actual byte
+  stream so XML validators / IDE schema-aware editors don't reject
+  the source file (the temp file written by install-task.ps1 has
+  no declaration; schtasks reads its UTF-16 BOM correctly).
+-->
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Supervises the Hawcx Desktop Agent: starts it on logon and respawns it on crash.</Description>
+    <Author>Hawcx Inc.</Author>
+    <URI>\Hawcx\Hawcx Desktop Agent</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+    </LogonTrigger>
+    <EventTrigger>
+      <Enabled>true</Enabled>
+      <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="Application"&gt;&lt;Select Path="Application"&gt;*[System[Provider[@Name='Hawcx Desktop Agent'] and EventID=1000]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
+      <Delay>PT30S</Delay>
+    </EventTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <GroupId>S-1-5-4</GroupId>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <DisallowStartOnRemoteAppSession>false</DisallowStartOnRemoteAppSession>
+    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT30S</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>__INSTALL_FOLDER__\hawcx-desktop-agent.exe</Command>
+    </Exec>
+  </Actions>
+</Task>
