@@ -1,15 +1,21 @@
-# Hawcx Desktop Agent MSI build orchestrator (Phase A.6 PR-7a — Bare MSI).
+# Hawcx Desktop Agent MSI build orchestrator (Phase A.6 PR-7a + PR-7b).
 #
 # What this does, end-to-end:
-#   1. Builds the agent in release mode via `cargo build --release`. We use
-#      `cargo build` rather than `cargo tauri build --no-bundle` because the
-#      `cargo tauri` CLI isn't required for our workflow — Tauri 2's bundler
-#      isn't doing anything we need (we ship our own WiX). Plain cargo
-#      produces hawcx-desktop-agent.exe under target/release/.
-#   2. Compiles the WiX source (Hawcx.wxs) against that exe via `wix build`.
-#      WiX preprocessor variables -d AgentExePath and -d ProductVersion are
-#      passed in so the .wxs stays version-agnostic.
-#   3. Drops the resulting .msi in target/installer/.
+#   1. Builds the agent in release mode via `cargo build --release` against
+#      `agent/src-tauri/`. We use `cargo build` rather than `cargo tauri
+#      build --no-bundle` because the `cargo tauri` CLI isn't required
+#      for our workflow — Tauri 2's bundler isn't doing anything we need
+#      (we ship our own WiX). Produces hawcx-desktop-agent.exe under
+#      `agent/src-tauri/target/release/`.
+#   2. Builds the firstrun helper crate (`agent/installer/firstrun/`) in
+#      release mode. Tiny standalone exe (~140KB) — see PR-7b. Produces
+#      hawcx-agent-firstrun.exe under
+#      `agent/installer/firstrun/target/release/`.
+#   3. Compiles the WiX source (Hawcx.wxs) against both binaries via
+#      `wix build`. WiX preprocessor variables `-d AgentExePath`,
+#      `-d FirstrunExePath`, and `-d ProductVersion` parameterize the
+#      .wxs so it stays version-agnostic.
+#   4. Drops the resulting .msi in `agent/src-tauri/target/installer/`.
 #
 # Prerequisites:
 #   * WiX v6+ on PATH (`wix --version` succeeds). Install via:
@@ -23,9 +29,8 @@
 #   pwsh agent/installer/build.ps1                    # default version
 #   pwsh agent/installer/build.ps1 -Version 1.2.3     # explicit version
 #
-# Out-of-scope for PR-7a (will land in subsequent PRs):
+# Out-of-scope for now (will land in subsequent PRs):
 #   * Authenticode signing (PR-8). Output here is unsigned.
-#   * Active Setup + firstrun helper (PR-7b).
 #   * Scheduled Task + firewall rule + force-purge custom action (PR-7c).
 #
 # Running this script does not interfere with `cargo tauri dev` or the
@@ -40,18 +45,20 @@ $ErrorActionPreference = "Stop"
 
 # Resolve repo paths off this script's location so the script works whether
 # invoked from the repo root, from agent/, or from anywhere else.
-$ScriptDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
+$ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $InstallerDir = $ScriptDir
-$AgentRoot   = Resolve-Path (Join-Path $ScriptDir "..\src-tauri")
-$RepoRoot    = Resolve-Path (Join-Path $ScriptDir "..\..")
-$WxsPath     = Join-Path $InstallerDir "wix\Hawcx.wxs"
-$OutputDir   = Join-Path $AgentRoot "target\installer"
-$MsiPath     = Join-Path $OutputDir "hawcx-agent-$Version-x64.msi"
-$AgentExe    = Join-Path $AgentRoot "target\release\hawcx-desktop-agent.exe"
+$AgentRoot    = Resolve-Path (Join-Path $ScriptDir "..\src-tauri")
+$FirstrunRoot = Resolve-Path (Join-Path $ScriptDir "firstrun")
+$WxsPath      = Join-Path $InstallerDir "wix\Hawcx.wxs"
+$OutputDir    = Join-Path $AgentRoot "target\installer"
+$MsiPath      = Join-Path $OutputDir "hawcx-agent-$Version-x64.msi"
+$AgentExe     = Join-Path $AgentRoot    "target\release\hawcx-desktop-agent.exe"
+$FirstrunExe  = Join-Path $FirstrunRoot "target\release\hawcx-agent-firstrun.exe"
 
 Write-Host "==> Hawcx Desktop Agent MSI build" -ForegroundColor Cyan
 Write-Host "    Version       : $Version"
 Write-Host "    Agent root    : $AgentRoot"
+Write-Host "    Firstrun root : $FirstrunRoot"
 Write-Host "    WXS source    : $WxsPath"
 Write-Host "    Output MSI    : $MsiPath"
 Write-Host ""
@@ -78,13 +85,13 @@ Write-Host "==> Using WiX: $WixExe" -ForegroundColor Green
 & $WixExe --version
 Write-Host ""
 
-# Step 1: cargo build --release.
-Write-Host "==> Step 1/2: cargo build --release" -ForegroundColor Cyan
+# Step 1: cargo build --release for the main agent.
+Write-Host "==> Step 1/3: cargo build --release (main agent)" -ForegroundColor Cyan
 Push-Location $AgentRoot
 try {
     & cargo build --release
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build --release failed (exit $LASTEXITCODE)"
+        throw "cargo build --release (agent) failed (exit $LASTEXITCODE)"
     }
 }
 finally {
@@ -97,13 +104,37 @@ if (-not (Test-Path $AgentExe)) {
 Write-Host "    Built: $AgentExe ($([math]::Round((Get-Item $AgentExe).Length / 1MB, 1)) MB)"
 Write-Host ""
 
-# Step 2: wix build.
-Write-Host "==> Step 2/2: wix build (Hawcx.wxs -> $MsiPath)" -ForegroundColor Cyan
+# Step 2: cargo build --release for the firstrun helper.
+# Separate Cargo project (NOT a workspace member) — keeps the helper's
+# dependency closure visibly tiny + lets the helper's release profile
+# (LTO/strip/abort-on-panic) diverge from the main agent's without
+# affecting the agent build's iteration time.
+Write-Host "==> Step 2/3: cargo build --release (firstrun helper)" -ForegroundColor Cyan
+Push-Location $FirstrunRoot
+try {
+    & cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --release (firstrun) failed (exit $LASTEXITCODE)"
+    }
+}
+finally {
+    Pop-Location
+}
+
+if (-not (Test-Path $FirstrunExe)) {
+    throw "Expected firstrun helper not found at $FirstrunExe after cargo build."
+}
+Write-Host "    Built: $FirstrunExe ($([math]::Round((Get-Item $FirstrunExe).Length / 1KB, 0)) KB)"
+Write-Host ""
+
+# Step 3: wix build.
+Write-Host "==> Step 3/3: wix build (Hawcx.wxs -> $MsiPath)" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 & $WixExe build `
     -arch x64 `
     -d "AgentExePath=$AgentExe" `
+    -d "FirstrunExePath=$FirstrunExe" `
     -d "ProductVersion=$Version" `
     -out $MsiPath `
     $WxsPath

@@ -1,0 +1,46 @@
+[package]
+name = "hawcx-agent-firstrun"
+version = "0.1.0"
+description = "Per-user first-launch helper for Hawcx Desktop Agent — invoked by Active Setup on first logon"
+authors = ["Hawcx Engineering"]
+license = "Proprietary"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "hawcx-agent-firstrun"
+path = "src/main.rs"
+
+[dependencies]
+# Standalone — no shared crates with the main agent. Keeps the helper
+# binary tiny and reduces the Authenticode-signing surface (PR-8). Every
+# dep here gets reviewed by anyone touching the firstrun bootstrap.
+
+# Windows FFI: registry (HKCU/HKLM), process spawn (CreateProcessW),
+# Authenticode (WinVerifyTrust — used as a no-op stub in PR-7b until
+# PR-8 wires real signing).
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
+] }
+
+# Resolve %LOCALAPPDATA% the same way the main agent's `dirs` crate
+# resolves %APPDATA% — keeps path semantics consistent between the
+# helper and the agent it spawns.
+dirs = "5"
+
+[profile.release]
+# The helper is on the cold path (one execution per user, ever) so
+# strip + LTO for the smallest possible binary. Less to sign, less to
+# verify, and Active Setup runs synchronously during logon — every
+# millisecond of binary load time is felt by the user.
+strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

@@ -156,6 +156,26 @@
             KeyPath="yes" />
       </Component>
 
+      <!--
+        Phase A.6 PR-7b — per-user firstrun helper.
+
+        Drops `hawcx-agent-firstrun.exe` next to the main agent so the
+        Active Setup component (below) has a stable on-disk path to
+        invoke. The helper is small (~140 KB after LTO+strip) so the
+        added MSI footprint is negligible.
+
+        Lives under INSTALLFOLDER alongside MainAgentExe — the helper
+        derives the main agent path from its own location at runtime
+        via GetModuleFileNameW.
+      -->
+      <Component Id="FirstrunHelperExe" Guid="9C2A4D8E-3B7F-4A1C-8D5B-6E2F4A1C8D60">
+        <File
+            Id="HawcxAgentFirstrunExe"
+            Name="hawcx-agent-firstrun.exe"
+            Source="$(var.FirstrunExePath)"
+            KeyPath="yes" />
+      </Component>
+
       <Component Id="RegistrySettings" Guid="A1B2C3D4-5E6F-7A8B-9C0D-1E2F3A4B5C60">
         <RegistryKey Root="HKLM" Key="SOFTWARE\Hawcx\Agent">
           <RegistryValue
@@ -175,6 +195,65 @@
               Name="InstalledVersion"
               Value="$(var.ProductVersion)"
               KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+
+      <!--
+        Phase A.6 PR-7b — Active Setup component.
+
+        This registers the per-user bootstrap mechanism. On the first
+        interactive logon after install, Windows runs the StubPath
+        once per user, executing `hawcx-agent-firstrun.exe` in that
+        user's session. The helper writes HKCU keys + spawns the main
+        agent. See spec §4.2 + §5.
+
+        The `Version` attribute follows MAJOR,MINOR,BUILD,REV with
+        COMMA separators (NOT dots — `1.0.0.0` silently disables
+        comparison and is the #1 footgun per spec §5.1). Bumping any
+        component triggers a re-run on next logon for users who
+        already bootstrapped under the old version. The current value
+        `1,0,0,0` is the v1.0.0 baseline; future helper changes bump
+        per the spec rules.
+
+        Component GUID is stable across versions — it identifies the
+        Active Setup ENTRY, which MSI replaces on upgrade. The
+        Active Setup subkey GUID (`{4F8B5A2D-...}` embedded in the Key
+        attribute below) is also stable across versions so Active
+        Setup's HKLM-vs-HKCU Version comparison sees the same
+        component identity on upgrade — bumping the subkey GUID would
+        re-fire the bootstrap on every user even when nothing in the
+        helper changed.
+
+        StubPath escapes the path expansion `[#HawcxAgentFirstrunExe]`
+        — that's WiX-speak for "MSI-format-string the file's install
+        location at install time". At install time it expands to e.g.
+        `"C:\Program Files\Hawcx\Desktop Agent\hawcx-agent-firstrun.exe"`
+        which Active Setup CreateProcessW's directly.
+      -->
+      <Component Id="ActiveSetupBootstrap" Guid="2E7B1A3F-4C8D-5E2A-9F6B-1A4C7D8E2F30">
+        <RegistryKey
+            Root="HKLM"
+            Key="SOFTWARE\Microsoft\Active Setup\Installed Components\{4F8B5A2D-7E3C-4D9A-B6F1-8C2D5E7A1B40}">
+          <RegistryValue
+              Type="string"
+              Value="Hawcx Desktop Agent (per-user setup)"
+              KeyPath="yes" />
+          <RegistryValue
+              Type="string"
+              Name="ComponentID"
+              Value="HawcxAgent" />
+          <RegistryValue
+              Type="string"
+              Name="Locale"
+              Value="*" />
+          <RegistryValue
+              Type="string"
+              Name="StubPath"
+              Value="[#HawcxAgentFirstrunExe]" />
+          <RegistryValue
+              Type="string"
+              Name="Version"
+              Value="1,0,0,0" />
         </RegistryKey>
       </Component>
 
