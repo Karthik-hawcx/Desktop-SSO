@@ -121,6 +121,17 @@ pub fn x25519_public_from_jwk(jwk: &X25519Jwk) -> Result<[u8; 32], ZkaError> {
 // Persisted record (DPAPI- or TPM-wrapped blob on disk)
 // ---------------------------------------------------------------------------
 
+/// On-disk schema version of `DeviceRecord`. Bumped on any breaking
+/// format change. `#[serde(default = "schema_v1")]` so pre-A.6 records
+/// (which lack the field) parse cleanly as version 1. Records written
+/// by a *newer* agent (`schema_version > SUPPORTED_SCHEMA_VERSION`) are
+/// refused at challenge time with `UakLost` — see `zka_a4::handle_challenge`
+/// for the refusal site. Forward-incompat is treated as a clean
+/// re-enroll prompt rather than a crash.
+fn schema_v1() -> u32 {
+    1
+}
+
 /// Per-account UAK record persisted by the agent. Mirrors the SDK's UAK
 /// keypair role from pre-A.3 IndexedDB storage; in A.3 this is the
 /// canonical store and the SDK no longer holds a copy. Pre-A.3 fields like
@@ -129,6 +140,12 @@ pub fn x25519_public_from_jwk(jwk: &X25519Jwk) -> Result<[u8; 32], ZkaError> {
 /// zero-fills them since the agent never owns the SDK-side AES-GCM wrap.
 #[derive(Debug, Clone, Serialize, Deserialize, Zeroize)]
 pub struct DeviceRecord {
+    /// On-disk schema version. See module-level note on `schema_v1`. v1
+    /// covers every record format from A.3 through A.6; future major
+    /// schema breaks (e.g. ECDSA signing replacing Ed25519) will bump.
+    #[zeroize(skip)]
+    #[serde(default = "schema_v1")]
+    pub schema_version: u32,
     /// Hawcx Config ID this enrollment belongs to.
     #[zeroize(skip)]
     pub config_id: String,
@@ -195,6 +212,14 @@ pub struct DeviceRecord {
     pub enrolled_at_ms: i64,
     /// Unix-millis expiry (default: enrollment + 30 days).
     pub expires_at_ms: i64,
+}
+
+impl DeviceRecord {
+    /// Highest `schema_version` this agent build can interpret. Records
+    /// with `schema_version > SUPPORTED_SCHEMA_VERSION` are treated as
+    /// `UakLost` at challenge time — i.e. they were written by a newer
+    /// agent that taught the format something this binary doesn't know.
+    pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 }
 
 // ---------------------------------------------------------------------------
@@ -366,6 +391,7 @@ pub fn setup_device(
         .unwrap_or(0);
 
     let record = DeviceRecord {
+        schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
         config_id: config_id.into(),
         email: user_id.into(),
         algorithm_type: ALGORITHM_ED25519.into(),
@@ -404,6 +430,20 @@ pub fn handle_device_challenge(
 ) -> Result<ChallengeOutcome, ZkaError> {
     use base64::engine::general_purpose::STANDARD;
     use ed25519_dalek::{Signer, SigningKey};
+
+    // Forward-compat refusal. A record written by a newer agent (one
+    // that taught the format something this binary doesn't know about)
+    // is treated as `UakLost` — surfaces as a clean re-enroll prompt
+    // rather than a confusing crash. Backward-compat is handled by
+    // serde defaults on the field itself.
+    if record.schema_version > DeviceRecord::SUPPORTED_SCHEMA_VERSION {
+        tracing::warn!(
+            record_version = record.schema_version,
+            agent_supports = DeviceRecord::SUPPORTED_SCHEMA_VERSION,
+            "Record schema_version exceeds agent support; signalling UakLost"
+        );
+        return Err(ZkaError::UakLost);
+    }
 
     if record.ed25519_secret == [0u8; 32] {
         return Err(ZkaError::Invalid(
@@ -575,6 +615,7 @@ mod tests {
     #[test]
     fn handle_challenge_rejects_legacy_record_without_ed25519_secret() {
         let legacy = super::DeviceRecord {
+            schema_version: super::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
             algorithm_type: super::ALGORITHM_ED25519.into(),
@@ -634,8 +675,108 @@ mod tests {
     }
 
     #[test]
+    fn handle_device_challenge_refuses_record_with_future_schema_version() {
+        // Forward-compat: a record claiming schema_version > SUPPORTED is
+        // rejected as UakLost so the SDK can drop into re-enroll.
+        let mut record = super::DeviceRecord {
+            schema_version: super::DeviceRecord::SUPPORTED_SCHEMA_VERSION + 1,
+            config_id: "cfg".into(),
+            email: "alice@example.com".into(),
+            algorithm_type: super::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
+            uak_secret: [0u8; 32],
+            peer_public: Vec::new(),
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [42u8; 32], // populated so we'd pass the next check
+            keyset_b64: String::new(),
+            hindex_b64: String::new(),
+            sk2_b64: String::new(),
+            enrolled_at_ms: 0,
+            expires_at_ms: 0,
+        };
+        let result = super::handle_device_challenge(&record, "", "example.com");
+        assert!(
+            matches!(result, Err(super::ZkaError::UakLost)),
+            "expected UakLost for future schema_version, got {result:?}"
+        );
+
+        // Sanity: at the SUPPORTED version, the same record progresses
+        // past the schema gate (and fails on a different check, since
+        // the challenge_b64 is empty — we just want to confirm the gate
+        // didn't fire).
+        record.schema_version = super::DeviceRecord::SUPPORTED_SCHEMA_VERSION;
+        let result = super::handle_device_challenge(&record, "", "example.com");
+        assert!(
+            !matches!(result, Err(super::ZkaError::UakLost)),
+            "supported version must not trip the schema gate"
+        );
+    }
+
+    #[test]
+    fn device_record_pre_schema_version_field_parses_as_v1() {
+        // A record from before PR-1 (no `schema_version` key in JSON)
+        // must round-trip cleanly via #[serde(default = "schema_v1")]
+        // and surface as version 1 in memory. This is the upgrade-safety
+        // invariant: every record on every customer's disk pre-A.6 is
+        // implicitly v1 and the v1 agent (this binary) understands it.
+        let json = r#"{
+            "config_id": "cfg",
+            "email": "alice@example.com",
+            "algorithm_type": "Ed25519",
+            "uak_secret": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+            "peer_public": [],
+            "combinedprs": [],
+            "iv0": [0,0,0,0,0,0,0,0,0,0,0,0],
+            "ed25519_secret": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+            "keyset_b64": "",
+            "hindex_b64": "",
+            "sk2_b64": "",
+            "salt0": [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+            "tpm_key_handle_name": "",
+            "enrolled_at_ms": 1700000000000,
+            "expires_at_ms": 0
+        }"#;
+        let r: super::DeviceRecord = serde_json::from_str(json).expect("parse");
+        assert_eq!(
+            r.schema_version, 1,
+            "missing schema_version field must default to v1 for upgrade safety"
+        );
+    }
+
+    #[test]
+    fn device_record_explicit_schema_version_round_trip() {
+        let mut r = super::DeviceRecord {
+            schema_version: 2, // simulated future version
+            config_id: "c".into(),
+            email: "e".into(),
+            algorithm_type: super::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
+            uak_secret: [0u8; 32],
+            peer_public: Vec::new(),
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [0u8; 32],
+            keyset_b64: String::new(),
+            hindex_b64: String::new(),
+            sk2_b64: String::new(),
+            enrolled_at_ms: 0,
+            expires_at_ms: 0,
+        };
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(json.contains("\"schema_version\":2"));
+        let parsed: super::DeviceRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.schema_version, 2);
+        r.schema_version = 0; // suppress "unused mut" if compiler is strict
+        let _ = r;
+    }
+
+    #[test]
     fn device_record_supports_a3_1_fields() {
         let r = super::DeviceRecord {
+            schema_version: super::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "cfg".into(),
             email: "alice@example.com".into(),
             algorithm_type: super::ALGORITHM_ED25519.into(),
@@ -692,6 +833,7 @@ mod tests {
         // fields survive a JSON round-trip, and peer_public widening to
         // Vec<u8> holds 65-byte SEC1-uncompressed P-256 cleanly.
         let r = super::DeviceRecord {
+            schema_version: super::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "c".into(),
             email: "e".into(),
             algorithm_type: super::ALGORITHM_ED25519.into(),

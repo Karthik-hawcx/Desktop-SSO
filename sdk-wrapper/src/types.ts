@@ -29,6 +29,15 @@ export interface AgentErrorResponse {
 
 /** One enrolled Hawcx account on this Windows user. Drives the picker UI. */
 export interface AccountSummary {
+  /**
+   * Phase A.6 — on-disk schema version of the underlying DeviceRecord.
+   * Mirrors the Rust `AccountSummary::schema_version` field. Pickers
+   * can refuse to enumerate / surface a row whose `schema_version`
+   * exceeds what the SDK / agent build understands. Pre-A.6 sidecars
+   * default to 1; the agent sets this to its
+   * `DeviceRecord::SUPPORTED_SCHEMA_VERSION` on every new enrollment.
+   */
+  schema_version: number;
   config_id: string;
   email: string;
   algorithm: string;

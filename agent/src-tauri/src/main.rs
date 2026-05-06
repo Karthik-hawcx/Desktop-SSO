@@ -1131,6 +1131,7 @@ mod tests {
             fn list_accounts(&self) -> Result<Vec<AccountSummary>, crate::storage::StoreError> {
                 Ok(vec![
                     AccountSummary {
+                        schema_version: 1,
                         config_id: "cfg-A-12345678abcdef".into(),
                         email: "alice@example.com".into(),
                         algorithm: "Ed25519".into(),
@@ -1140,6 +1141,7 @@ mod tests {
                         tpm_key_handle_name: String::new(),
                     },
                     AccountSummary {
+                        schema_version: 1,
                         config_id: "cfg-A-12345678abcdef".into(),
                         email: "bob@example.com".into(),
                         algorithm: "Ed25519".into(),

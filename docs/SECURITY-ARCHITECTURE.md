@@ -280,7 +280,8 @@ CA chain.
         │                               # TPM-wrapped (TpmKeyStore) or
         │                               # DPAPI-wrapped (DpapiKeyStore fallback)
         └── {sha256(email|cfg)}.meta    # PLAINTEXT picker + replay-tuple
-                                         # cache (config_id, email,
+                                         # cache (schema_version,    ← A.6
+                                         #  config_id, email,
                                          #  algorithm, enrolled_at_ms,
                                          #  expires_at_ms, last_used_at_ms,
                                          #  tpm_key_handle_name,   ← A.4
@@ -288,6 +289,8 @@ CA chain.
                                          #  sk2_b64)
                                          # No private-key bytes.
 ```
+
+The `schema_version` field (added in Phase A.6 PR-1) is a non-secret integer mirroring `DeviceRecord::schema_version`. The picker (`list_accounts`) and `handle_device_challenge` both refuse records whose version exceeds `DeviceRecord::SUPPORTED_SCHEMA_VERSION` — forward-compat refusal at the picker layer means the agent doesn't fire Hello to read a record it can't interpret anyway, and forward-compat refusal at the challenge layer routes the failure cleanly into the SDK's existing `UakLost` re-enroll path. Pre-A.6 sidecars surface as version 1 via `#[serde(default)]`.
 
 The `tpm_key_handle_name` field (added with the dashboard work, PR #15) is a deterministic 64-hex name that the agent uses to re-open the persistent NCrypt key on each sign-in. It is *not* a secret — anyone with the name and access to this Windows user's TPM can open the key, but doing that already requires running as this user, and `MS_PLATFORM_CRYPTO_PROVIDER` will fire Hello before it releases any signing capability. Surfacing the field in the plaintext sidecar lets the dashboard render the A.3.1-vs-A.4 phase pill without unwrapping the encrypted `.dev` blob.
 

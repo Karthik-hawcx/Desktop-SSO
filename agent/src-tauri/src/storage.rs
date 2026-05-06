@@ -49,6 +49,14 @@ pub enum StoreError {
 /// secret bytes, just the identifiers needed to drive an account picker.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct AccountSummary {
+    /// Mirror of `DeviceRecordMeta::schema_version`. Pickers can refuse
+    /// to enumerate / surface a row whose schema_version exceeds the
+    /// agent's `DeviceRecord::SUPPORTED_SCHEMA_VERSION` (forward-compat
+    /// refusal at the picker layer, matching the gate at challenge time).
+    /// Pre-A.6 sidecars surface as `1` because `DeviceRecordMeta`'s
+    /// own `#[serde(default)]` covers the missing-field case at parse
+    /// time and we just propagate that here.
+    pub schema_version: u32,
     pub config_id: String,
     pub email: String,
     pub algorithm: String,
@@ -301,6 +309,7 @@ impl KeyStore for DpapiKeyStore {
             // enrolled_at_ms — the picker still gets a "X ago" string,
             // it just won't reflect post-enrollment usage.
             accounts.push(AccountSummary {
+                schema_version: record.schema_version,
                 config_id: record.config_id.clone(),
                 email: record.email.clone(),
                 algorithm: record.algorithm_type.clone(),
@@ -357,8 +366,18 @@ impl TpmKeyStore {
     }
 }
 
+fn default_meta_schema_v1() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct DeviceRecordMeta {
+    /// Mirror of `DeviceRecord::schema_version`. Lets the picker
+    /// (`list_accounts`) refuse to enumerate accounts written by a newer
+    /// agent without firing Hello. Empty/missing in pre-A.6 sidecars
+    /// → defaults to v1.
+    #[serde(default = "default_meta_schema_v1")]
+    schema_version: u32,
     config_id: String,
     email: String,
     algorithm: String,
@@ -423,6 +442,7 @@ impl KeyStore for TpmKeyStore {
         // Phase A.3.1: also carries the IDP-replay tuple so `lookup_handler`
         // can surface it without firing Hello.
         let meta = DeviceRecordMeta {
+            schema_version: record.schema_version,
             config_id: record.config_id.clone(),
             email: record.email.clone(),
             algorithm: record.algorithm_type.clone(),
@@ -533,6 +553,7 @@ impl KeyStore for TpmKeyStore {
                 meta.last_used_at_ms
             };
             accounts.push(AccountSummary {
+                schema_version: meta.schema_version,
                 config_id: meta.config_id,
                 email: meta.email,
                 algorithm: meta.algorithm,
@@ -729,6 +750,7 @@ mod tests {
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         crate::zka::DeviceRecord {
+            schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: config_id.into(),
             email: email.into(),
             algorithm_type: crate::zka::ALGORITHM_ED25519.into(),

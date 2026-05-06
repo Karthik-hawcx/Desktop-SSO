@@ -123,6 +123,7 @@ pub async fn create_handler(
     // setup_device flow but don't persist it.
     let _ = &req.domain;
     let record = DeviceRecord {
+        schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
         config_id: req.config_id.clone(),
         email: req.email.clone(),
         algorithm_type: ALGORITHM_ED25519.into(),
@@ -437,6 +438,7 @@ mod tests {
         let mut uak_arr = [0u8; 32];
         uak_arr.copy_from_slice(&uak_private);
         let record = crate::zka::DeviceRecord {
+            schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "tenant-A".into(),
             email: "alice@example.com".into(),
             algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
@@ -522,6 +524,7 @@ mod tests {
     async fn lookup_a3_1_record_uses_meta_fast_path_no_pubkey() {
         let (state, _tmp) = test_state();
         let record = crate::zka::DeviceRecord {
+            schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "tenant-A".into(),
             email: "alice@example.com".into(),
             algorithm_type: crate::zka::ALGORITHM_ED25519.into(),

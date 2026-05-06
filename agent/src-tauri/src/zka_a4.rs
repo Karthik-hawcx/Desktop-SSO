@@ -193,6 +193,7 @@ pub fn setup_device(
     //     from combinedsalt (returned by IDP at challenge time) via SK1.
     salt0.zeroize();
     let record = DeviceRecord {
+        schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
         config_id: config_id.into(),
         email: user_id.into(),
         algorithm_type: ALGORITHM_ED25519.into(),
@@ -225,6 +226,17 @@ pub fn handle_device_challenge(
     combinedsalt_b64: &str,
     domain: &str,
 ) -> Result<ChallengeOutcome, ZkaError> {
+    // Forward-compat refusal. See `zka::handle_device_challenge` for
+    // rationale. Same UakLost surface so the SDK's re-enroll path
+    // covers both A.3.1 and A.4 record-shape future-version mismatches.
+    if record.schema_version > DeviceRecord::SUPPORTED_SCHEMA_VERSION {
+        tracing::warn!(
+            record_version = record.schema_version,
+            agent_supports = DeviceRecord::SUPPORTED_SCHEMA_VERSION,
+            "A.4 record schema_version exceeds agent support; signalling UakLost"
+        );
+        return Err(ZkaError::UakLost);
+    }
     if record.tpm_key_handle_name.is_empty() {
         return Err(ZkaError::Invalid(
             "DeviceRecord has no tpm_key_handle_name — not an A.4 record".into(),
@@ -426,6 +438,7 @@ mod tests {
         let backend: Arc<dyn NCryptBackend> = Arc::new(crate::ncrypt::mock::MockBackend::new());
 
         let stub = DeviceRecord {
+            schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "c".into(),
             email: "e".into(),
             algorithm_type: ALGORITHM_ED25519.into(),
@@ -458,6 +471,7 @@ mod tests {
         let backend: Arc<dyn NCryptBackend> = Arc::new(crate::ncrypt::mock::MockBackend::new());
 
         let stub = DeviceRecord {
+            schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: "c".into(),
             email: "e".into(),
             algorithm_type: ALGORITHM_ED25519.into(),
