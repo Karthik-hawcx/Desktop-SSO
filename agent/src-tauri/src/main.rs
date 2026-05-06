@@ -19,6 +19,7 @@ mod handlers;
 mod idp_client;
 mod integrity;
 mod ncrypt;
+mod port_json;
 mod server;
 mod settings;
 mod state;

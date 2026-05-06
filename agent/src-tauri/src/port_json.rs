@@ -1,0 +1,172 @@
+// Port-conflict fallback manifest (Phase A.6 PR-4).
+//
+// Multi-user-on-one-machine scenarios (Fast User Switching, RDP, family
+// PC) put two agent processes on the same Windows machine — each in
+// its own Windows-user session, each per-user-isolated, but both
+// trying to bind `127.0.0.1:4443`. The first user wins; the second
+// hits `EADDRINUSE` and either fails or has to fall back.
+//
+// PR-4's design: the server tries `127.0.0.1:HAWCX_AGENT_PORT` (default
+// 4443); on `AddrInUse`, it binds ephemeral `127.0.0.1:0` and lets the
+// OS pick a free port. The chosen port lands in
+// `%APPDATA%\Hawcx\agent\port.json` so dashboard / Tauri-IPC clients
+// (which run in-process) and informed external clients can discover it.
+//
+// **Why no HMAC tag** (deviation from spec §11.3 wire format). The
+// original spec had a `tag` field claimed to be `HMAC(per_user_secret,
+// port)` to defeat port-redirect attacks. But the per-user secret was
+// supposed to live in `KeyCredentialManager` — accessible only with
+// Hello — and the SDK runs in a browser that has zero access to
+// KeyCredentialManager. So the SDK could not compute the HMAC even if
+// it wanted to. PR-4 drops the `tag` field; the real authentication
+// is the agent's pinned TLS cert, which is the per-machine identity
+// the SDK validates at handshake time. The cert's SHA-256 fingerprint
+// is included in the manifest as a sanity check (SDK computes the
+// same hash and refuses to read a port.json that points at a
+// different agent identity), but the fingerprint isn't a secret —
+// the SDK has access to the cert PEM via the same `%APPDATA%` path.
+//
+// In short: the file is a **discovery manifest**, not an
+// authentication boundary. Authentication is done by TLS.
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortManifest {
+    /// Schema version. Bumped on breaking shape changes.
+    pub schema_version: u32,
+    /// Loopback port the agent bound. Always `127.0.0.1:port`; the
+    /// caller is responsible for pre-pending the loopback address.
+    pub port: u16,
+    /// PID of the agent process. Useful for the dashboard to confirm
+    /// the agent it talks to is the one whose port.json it just read.
+    pub pid: u32,
+    /// SHA-256 of the agent's TLS cert PEM bytes (`agent.pem` content).
+    /// Hex-encoded, lowercase, no separators. Lets a reader confirm
+    /// "this manifest was emitted by an agent whose cert I already
+    /// trust" before opening the socket. Real authentication is done
+    /// by the TLS handshake; this is a discovery sanity check.
+    pub cert_sha256_hex: String,
+    /// Unix-millis the manifest was written.
+    pub issued_at_ms: i64,
+}
+
+impl PortManifest {
+    pub fn new(port: u16, cert_pem: &str) -> Self {
+        let mut h = Sha256::new();
+        h.update(cert_pem.as_bytes());
+        let digest = h.finalize();
+        let cert_sha256_hex = digest.iter().fold(String::with_capacity(64), |mut s, b| {
+            use std::fmt::Write as _;
+            let _ = write!(s, "{:02x}", b);
+            s
+        });
+        let issued_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        Self {
+            schema_version: 1,
+            port,
+            pid: std::process::id(),
+            cert_sha256_hex,
+            issued_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PortJsonError {
+    #[error("could not resolve %APPDATA%")]
+    NoAppData,
+    #[error("port.json I/O failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("port.json JSON serialize failed: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
+
+/// Resolve the canonical port.json path. `%APPDATA%\Hawcx\agent\port.json`.
+pub fn manifest_path() -> Option<PathBuf> {
+    Some(
+        dirs::config_dir()?
+            .join("Hawcx")
+            .join("agent")
+            .join("port.json"),
+    )
+}
+
+/// Atomic temp-file + rename write. A crash mid-write either keeps the
+/// old manifest intact OR commits the new one whole. Same crash-safety
+/// pattern as `settings::save()`.
+pub fn write(manifest: &PortManifest) -> Result<(), PortJsonError> {
+    let path = manifest_path().ok_or(PortJsonError::NoAppData)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::to_vec_pretty(manifest)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json)?;
+    fs::rename(&tmp, &path)?;
+    tracing::info!(
+        port = manifest.port,
+        path = %path.display(),
+        "port.json manifest written"
+    );
+    Ok(())
+}
+
+/// Best-effort cleanup on graceful shutdown. Not strictly required —
+/// stale port.json on next boot is harmless because the agent
+/// overwrites at startup — but keeps `%APPDATA%` tidy. Failures are
+/// logged at debug.
+#[allow(dead_code)] // wired into the shutdown path in a follow-up panic-hook PR
+pub fn remove_if_present() {
+    let Some(path) = manifest_path() else {
+        return;
+    };
+    if let Err(e) = fs::remove_file(&path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::debug!(error = %e, path = %path.display(), "port.json remove failed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_sha256_is_stable_for_identical_input() {
+        let m1 = PortManifest::new(4443, "PEM-CONTENT-A");
+        let m2 = PortManifest::new(4443, "PEM-CONTENT-A");
+        assert_eq!(m1.cert_sha256_hex, m2.cert_sha256_hex);
+        assert_eq!(m1.cert_sha256_hex.len(), 64); // 256 bits hex
+        assert!(m1
+            .cert_sha256_hex
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() && (c.is_ascii_digit() || c.is_ascii_lowercase())));
+    }
+
+    #[test]
+    fn cert_sha256_differs_for_different_certs() {
+        let m1 = PortManifest::new(4443, "PEM-A");
+        let m2 = PortManifest::new(4443, "PEM-B");
+        assert_ne!(m1.cert_sha256_hex, m2.cert_sha256_hex);
+    }
+
+    #[test]
+    fn manifest_round_trips_via_json() {
+        let m = PortManifest::new(49832, "PEM-X");
+        let json = serde_json::to_string(&m).unwrap();
+        let back: PortManifest = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.port, 49832);
+        assert_eq!(back.cert_sha256_hex, m.cert_sha256_hex);
+        assert_eq!(back.schema_version, 1);
+    }
+}
