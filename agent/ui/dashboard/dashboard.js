@@ -139,6 +139,8 @@ const statusEls = {
   topbarBind: document.getElementById('topbar-bind'),
   topbarTpm: document.getElementById('topbar-tpm'),
   banner: document.getElementById('tpm-banner'),
+  restrictedBanner: document.getElementById('restricted-banner'),
+  restrictedDetail: document.getElementById('restricted-detail'),
   precondI: document.getElementById('precond-i'),
   precondII: document.getElementById('precond-ii'),
   precondIIDetail: document.getElementById('precond-ii-detail'),
@@ -182,6 +184,28 @@ async function refreshStatus() {
 
     // Banner
     statusEls.banner.hidden = tpm.available;
+
+    // Phase A.6 PR-3 — restricted-mode banner. Surfaces both the
+    // self-integrity-failed case (PR-2) and the kill-switch advisory
+    // case (PR-3); the agent can't tell the user-facing dashboard
+    // apart from the network because both flow through `restricted`.
+    if (statusEls.restrictedBanner) {
+      const restricted = !!h.restricted;
+      statusEls.restrictedBanner.hidden = !restricted;
+      if (restricted && statusEls.restrictedDetail && h.integrity) {
+        const status = h.integrity.status || 'unknown';
+        if (status === 'tampered') {
+          statusEls.restrictedDetail.textContent =
+            'The agent binary failed an integrity check. Reinstall the agent to recover.';
+        } else if (status === 'unsigned') {
+          statusEls.restrictedDetail.textContent =
+            'This release is unsigned and disallowed by policy. Install the official signed build.';
+        } else {
+          statusEls.restrictedDetail.textContent =
+            'Hawcx has flagged this version. Sign-ins are paused; install the latest agent to recover.';
+        }
+      }
+    }
 
     // Checks I — Windows session is unlocked. The agent answering /v1/health
     // is the proof; if we got here, the answer is yes.

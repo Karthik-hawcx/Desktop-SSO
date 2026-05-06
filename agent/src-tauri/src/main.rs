@@ -8,6 +8,7 @@
     windows_subsystem = "windows"
 )]
 
+mod advisories;
 mod biometric;
 mod config;
 mod crypto;
@@ -174,6 +175,46 @@ fn main() {
         integrity: Arc::new(integrity),
         restricted_mode: Arc::new(std::sync::atomic::AtomicBool::new(restricted)),
     };
+
+    // Phase A.6 PR-3 — kill-switch advisory fetch, best-effort. Runs in
+    // a detached task so it never blocks startup. On a deny-list match,
+    // flips restricted_mode and emits Event ID 3000 AdvisoryDenied.
+    // Network unreachable / 404 / signature failure all log + run
+    // normally — the channel is for "we shipped a known-bad version"
+    // scenarios, not general health.
+    let advisory_state = app_state.clone();
+    let advisory_base = cfg.base_url.clone();
+    let advisory_version = env!("CARGO_PKG_VERSION").to_string();
+    tauri::async_runtime::spawn(async move {
+        let http = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "Advisory HTTP client build failed; running normally");
+                return;
+            }
+        };
+        if let Some(m) = advisories::fetch_and_check(&advisory_base, &advisory_version, &http).await
+        {
+            advisory_state.set_restricted(true);
+            eventlog::emit(
+                eventlog::EventId::AdvisoryDenied,
+                eventlog::EventSeverity::Critical,
+                format!(
+                    "Hawcx-issued advisory denies version {}: {} (see {})",
+                    advisory_version, m.reason, m.advisory_url
+                ),
+            );
+            error!(
+                version = %advisory_version,
+                reason = %m.reason,
+                url = %m.advisory_url,
+                "Kill-switch advisory matched; agent in restricted mode (Hello-gated handlers will refuse with 503 INTEGRITY_FAILED)"
+            );
+        }
+    });
 
     let tauri_cfg = Arc::clone(&cfg);
 
