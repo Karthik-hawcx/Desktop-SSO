@@ -21,6 +21,7 @@ mod integrity;
 mod ncrypt;
 mod port_json;
 mod server;
+mod session_monitor;
 mod settings;
 mod state;
 mod storage;
@@ -176,6 +177,13 @@ fn main() {
         integrity: Arc::new(integrity),
         restricted_mode: Arc::new(std::sync::atomic::AtomicBool::new(restricted)),
     };
+
+    // Phase A.6 PR-5 — Fast User Switching / RDP-disconnect monitor.
+    // Polls the agent's own session state every 60s; on Active →
+    // Disconnected transition, eagerly clears wrap + presence caches
+    // so the original user reconnecting always re-prompts Hello.
+    // Detached task; never blocks startup.
+    session_monitor::spawn_monitor();
 
     // Phase A.6 PR-3 — kill-switch advisory fetch, best-effort. Runs in
     // a detached task so it never blocks startup. On a deny-list match,
