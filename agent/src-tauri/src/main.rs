@@ -13,8 +13,10 @@ mod config;
 mod crypto;
 mod dashboard;
 mod error;
+mod eventlog;
 mod handlers;
 mod idp_client;
+mod integrity;
 mod ncrypt;
 mod server;
 mod settings;
@@ -132,11 +134,45 @@ fn main() {
         }
     }
 
+    // Phase A.6 PR-2 — self-integrity gate. We capture the result on
+    // AppState so /v1/health can surface it, then propagate the
+    // policy decision to `restricted_mode`. Hello-gated handlers
+    // refuse with 503 INTEGRITY_FAILED when restricted.
+    let integrity = integrity::verify_self();
+    let restricted = integrity.enforces_restricted_mode();
+    eventlog::emit(
+        if restricted {
+            eventlog::EventId::IntegrityFailed
+        } else {
+            eventlog::EventId::AgentStarted
+        },
+        if restricted {
+            eventlog::EventSeverity::Error
+        } else {
+            eventlog::EventSeverity::Info
+        },
+        format!(
+            "Hawcx Desktop Agent {} — {}",
+            env!("CARGO_PKG_VERSION"),
+            integrity.human_summary()
+        ),
+    );
+    if restricted {
+        error!(
+            integrity = ?integrity,
+            "Self-integrity check failed; agent entering restricted mode (Hello-gated handlers will refuse with 503 INTEGRITY_FAILED)"
+        );
+    } else {
+        info!(integrity = ?integrity, "Self-integrity check passed");
+    }
+
     let app_state = state::AppState {
         config: Arc::clone(&cfg),
         idp,
         key_store,
         app_handle: Arc::new(OnceLock::new()),
+        integrity: Arc::new(integrity),
+        restricted_mode: Arc::new(std::sync::atomic::AtomicBool::new(restricted)),
     };
 
     let tauri_cfg = Arc::clone(&cfg);
@@ -1161,11 +1197,14 @@ mod tests {
             dashboard_enabled: false,
         });
         let mock = Arc::new(crate::idp_client::testing::MockIdpClient::ok("c", "d"));
+        let (integrity, restricted_mode) = state::AppState::test_integrity_pair();
         let state = state::AppState {
             config: cfg,
             idp: mock,
             key_store: Arc::new(StubStore),
             app_handle: Arc::new(std::sync::OnceLock::new()),
+            integrity,
+            restricted_mode,
         };
 
         let bundle = build_diagnostics_bundle(&state).expect("bundle builds");

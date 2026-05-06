@@ -43,6 +43,7 @@ pub async fn handler(
     State(state): State<AppState>,
     Json(req): Json<AuthenticateRequest>,
 ) -> Result<Json<AuthenticateResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() {
         return Err(AgentError::BadRequest("email is required".into()));
     }
@@ -130,12 +131,15 @@ mod tests {
             agent_port: 4443,
             dashboard_enabled: false,
         });
+        let (integrity, restricted_mode) = AppState::test_integrity_pair();
         (
             AppState {
                 config: cfg,
                 idp: mock,
                 key_store,
                 app_handle: Arc::new(std::sync::OnceLock::new()),
+                integrity,
+                restricted_mode,
             },
             tmp,
         )

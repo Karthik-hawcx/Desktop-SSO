@@ -39,6 +39,29 @@ pub enum AgentError {
 
     #[error("internal agent error: {0}")]
     Internal(String),
+
+    /// Phase A.6 PR-2 — the agent's self-integrity check failed at
+    /// startup, OR a kill-switch advisory (PR-3) deny-listed the
+    /// running version. Hello-gated paths refuse with this error
+    /// until the binary is replaced (or the advisory is lifted) and
+    /// the agent restarted. `/v1/health` continues to work so ops can
+    /// see why.
+    #[error("agent in restricted mode: {0}")]
+    Restricted(String),
+}
+
+/// Helper for handler guards. If `state.is_restricted()`, returns the
+/// `AgentError::Restricted` variant with a static message; otherwise
+/// `Ok(())`. Hello-gated handlers call this at the very top so a
+/// tampered or denied agent never reaches a Hello prompt or TPM op.
+pub fn guard_restricted_mode(state: &crate::state::AppState) -> Result<(), AgentError> {
+    if state.is_restricted() {
+        Err(AgentError::Restricted(
+            "self-integrity check failed or version deny-listed".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 impl IntoResponse for AgentError {
@@ -52,6 +75,7 @@ impl IntoResponse for AgentError {
             AgentError::TpmRequired => (StatusCode::BAD_GATEWAY, "TPM_REQUIRED"),
             AgentError::UakLost => (StatusCode::PRECONDITION_FAILED, "UAK_LOST"),
             AgentError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
+            AgentError::Restricted(_) => (StatusCode::SERVICE_UNAVAILABLE, "INTEGRITY_FAILED"),
         };
 
         // Log the full error server-side. Client only sees the code + short message.

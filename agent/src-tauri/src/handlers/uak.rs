@@ -98,6 +98,7 @@ pub async fn create_handler(
     State(state): State<AppState>,
     Json(req): Json<CreateRequest>,
 ) -> Result<Json<CreateResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() {
         return Err(AgentError::BadRequest("email is required".into()));
     }
@@ -218,6 +219,7 @@ pub async fn derive_handler(
     State(state): State<AppState>,
     Json(req): Json<DeriveRequest>,
 ) -> Result<Json<DeriveResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
         return Err(AgentError::BadRequest(
             "email and config_id required".into(),
@@ -277,6 +279,7 @@ pub async fn delete_handler(
     State(state): State<AppState>,
     Json(req): Json<DeleteRequest>,
 ) -> Result<Json<DeleteResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
         return Err(AgentError::BadRequest(
             "email and config_id required".into(),
@@ -351,12 +354,15 @@ mod tests {
             agent_port: 4443,
             dashboard_enabled: false,
         });
+        let (integrity, restricted_mode) = AppState::test_integrity_pair();
         (
             AppState {
                 config: cfg,
                 idp: mock,
                 key_store,
                 app_handle: Arc::new(std::sync::OnceLock::new()),
+                integrity,
+                restricted_mode,
             },
             tmp,
         )

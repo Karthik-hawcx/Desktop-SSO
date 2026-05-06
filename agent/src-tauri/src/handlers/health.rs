@@ -5,6 +5,7 @@ use axum::extract::State;
 use axum::Json;
 use serde::Serialize;
 
+use crate::integrity::IntegrityStatus;
 use crate::state::AppState;
 
 #[derive(Serialize)]
@@ -30,6 +31,16 @@ pub struct HealthResponse {
     /// an evaluator which Hawcx_v1_Windows_Agent_Profile we implement
     /// without revealing any per-session state.
     preconditions: Preconditions,
+    /// Phase A.6 PR-2 — outcome of the self-integrity check at startup.
+    /// Surfaces whether the agent has degraded into restricted mode
+    /// (Hello-gated handlers refusing with `503 INTEGRITY_FAILED`) and
+    /// why. SIEM dashboards can split fleets by `integrity.status`.
+    integrity: IntegrityStatus,
+    /// Phase A.6 PR-2 — true if the agent is currently refusing
+    /// Hello-gated requests because the integrity check failed OR a
+    /// kill-switch advisory matched. Convenience boolean over
+    /// `integrity` so dashboards don't need to switch on the variant.
+    restricted: bool,
 }
 
 #[derive(Serialize)]
@@ -120,6 +131,8 @@ pub fn build_response(state: &AppState) -> HealthResponse {
                 ready_to_sign,
             },
         },
+        integrity: (*state.integrity).clone(),
+        restricted: state.is_restricted(),
     }
 }
 

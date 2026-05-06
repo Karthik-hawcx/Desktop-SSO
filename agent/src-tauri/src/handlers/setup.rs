@@ -50,6 +50,7 @@ pub async fn setup_handler(
     State(state): State<AppState>,
     Json(req): Json<SetupRequest>,
 ) -> Result<Json<SetupResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() {
         return Err(AgentError::BadRequest("email is required".into()));
     }
@@ -127,6 +128,7 @@ pub async fn challenge_handler(
     State(state): State<AppState>,
     Json(req): Json<ChallengeRequest>,
 ) -> Result<Json<ChallengeResponse>, AgentError> {
+    crate::error::guard_restricted_mode(&state)?;
     if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
         return Err(AgentError::BadRequest(
             "email and config_id required".into(),
@@ -349,15 +351,43 @@ mod tests {
             agent_port: 4443,
             dashboard_enabled: false,
         });
+        let (integrity, restricted_mode) = AppState::test_integrity_pair();
         (
             AppState {
                 config: cfg,
                 idp: mock,
                 key_store,
                 app_handle: Arc::new(std::sync::OnceLock::new()),
+                integrity,
+                restricted_mode,
             },
             tmp,
         )
+    }
+
+    #[tokio::test]
+    async fn challenge_handler_refuses_when_restricted_mode_set() {
+        // PR-2 invariant: if the agent's self-integrity check failed
+        // (or a kill-switch advisory matched), every Hello-gated
+        // handler must refuse with `AgentError::Restricted` BEFORE
+        // touching the keystore or firing Hello. This test pokes the
+        // bool directly to simulate the post-startup state.
+        use axum::extract::State;
+        let (state, _tmp) = test_state();
+        state.set_restricted(true);
+
+        let req = ChallengeRequest {
+            email: "alice@example.com".into(),
+            config_id: "test-config-id".into(),
+            challenge: String::new(),
+            domain: "example.com".into(),
+            combinedsalt: String::new(),
+        };
+        let result = challenge_handler(State(state), axum::Json(req)).await;
+        match result {
+            Err(crate::error::AgentError::Restricted(_)) => {}
+            other => panic!("expected Restricted error, got {other:?}"),
+        }
     }
 
     #[tokio::test]
