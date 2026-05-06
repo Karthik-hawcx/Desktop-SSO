@@ -290,7 +290,7 @@ CA chain.
                                          # No private-key bytes.
 ```
 
-The `schema_version` field (added in Phase A.6 PR-1) is a non-secret integer mirroring `DeviceRecord::schema_version`. The picker (`list_accounts`) and `handle_device_challenge` both refuse records whose version exceeds `DeviceRecord::SUPPORTED_SCHEMA_VERSION` — forward-compat refusal at the picker layer means the agent doesn't fire Hello to read a record it can't interpret anyway, and forward-compat refusal at the challenge layer routes the failure cleanly into the SDK's existing `UakLost` re-enroll path. Pre-A.6 sidecars surface as version 1 via `#[serde(default)]`.
+The `schema_version` field (added in Phase A.6 PR-1) is a non-secret integer mirroring `DeviceRecord::schema_version`. The **enforcement** lives at challenge time: `zka::handle_device_challenge` and `zka_a4::handle_device_challenge` both refuse records whose version exceeds `DeviceRecord::SUPPORTED_SCHEMA_VERSION`, returning `ZkaError::UakLost` — which the SDK already handles as a re-enroll prompt. The picker (`list_accounts`) propagates `schema_version` through `AccountSummary` so a future UI layer can decorate forward-incompat rows ("written by a newer agent — re-enroll required"), but currently surfaces the row unchanged because the challenge-layer gate is the actual security boundary; an attacker who could insert a forward-incompat record on disk has same-Windows-user write access, in which case the picker enumeration is the least of the concerns. Pre-A.6 sidecars surface as version 1 via `#[serde(default)]`.
 
 The `tpm_key_handle_name` field (added with the dashboard work, PR #15) is a deterministic 64-hex name that the agent uses to re-open the persistent NCrypt key on each sign-in. It is *not* a secret — anyone with the name and access to this Windows user's TPM can open the key, but doing that already requires running as this user, and `MS_PLATFORM_CRYPTO_PROVIDER` will fire Hello before it releases any signing capability. Surfacing the field in the plaintext sidecar lets the dashboard render the A.3.1-vs-A.4 phase pill without unwrapping the encrypted `.dev` blob.
 
@@ -420,10 +420,26 @@ dashboard's own idle-lock provides a useful second floor specifically
 for the case where the user's session is unlocked but the dashboard
 window has been left open and unattended.
 
+**Phase A.6 PR-5 — Fast User Switching / RDP-disconnect.** The
+`session_monitor` task (in `agent/src-tauri/src/session_monitor.rs`)
+polls `WTSQuerySessionInformationW` every 60 seconds; on a detected
+`WTSActive → WTSDisconnected` transition (FUS away, RDP idle
+disconnect, screen lock with session disconnect), the monitor eagerly
+calls `tpm::clear_wrap_cache()` + `biometric::clear_presence_cache()`
+so the original user reconnecting always re-prompts Hello. This
+defends the second-human-at-the-same-keyboard scenario where the
+first user's wrap+presence caches would otherwise still be warm in
+memory for the duration of the cache TTLs (60s default presence,
+5min default wrap). The monitor runs under a supervisor that
+respawns on panic with a 60s backoff and emits Event Log critical ID
+1000 on any panic — silent watchdog death is itself observable.
+
 ### 7.4 Network attacker on the same LAN
 
-**Capability:** can ARP-spoof, intercept DNS, talk to TCP/4443 on the
-victim's IP.
+**Capability:** can ARP-spoof, intercept DNS, talk to the agent's bound
+loopback port (`127.0.0.1:HAWCX_AGENT_PORT`, default 4443; ephemeral
+fallback if 4443 is taken on the local machine — see Phase A.6 PR-4
+and `port_json.rs`) on the victim's IP.
 
 **What they get:**
 - Nothing — the agent binds to `127.0.0.1` only, never `0.0.0.0`. The
@@ -433,7 +449,11 @@ victim's IP.
   ability to tamper without breaking the IDP's cert chain.
 
 **Mitigation:** match — loopback bind is verified in spec §8.2 and
-runtime via `netstat -an | findstr 4443`.
+runtime via `netstat -an | findstr 127.0.0.1:` (the port number itself
+is operator-configurable via `HAWCX_AGENT_PORT` and falls back to
+ephemeral if taken; the loopback address is the invariant, not the
+port). The actual bound port is also recorded in
+`%APPDATA%\Hawcx\agent\port.json`.
 
 ### 7.5 Attacker on a different Windows user account
 

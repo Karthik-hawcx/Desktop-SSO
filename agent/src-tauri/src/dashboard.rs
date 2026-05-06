@@ -149,6 +149,13 @@ pub async fn dashboard_forget_account(
 ) -> Result<(), String> {
     use tauri::Emitter;
     require_dashboard_window(&window)?;
+    // Phase A.6 PR-2 promised every Hello-gated write refuses in
+    // restricted mode. This Tauri IPC fires Hello via wrap-key derive
+    // (load_device_record) and mutates the keystore — same shape as
+    // every HTTP write handler that already gates this way.
+    if state.is_restricted() {
+        return Err("agent in restricted mode: 503 INTEGRITY_FAILED".to_string());
+    }
 
     // Load record first (fires Hello on TpmKeyStore via wrap-key derive).
     // Capture the TPM key name before deleting so we can wipe the NCrypt
@@ -238,10 +245,18 @@ pub async fn dashboard_get_settings(window: Window) -> Result<AgentSettings, Str
 #[tauri::command]
 pub async fn dashboard_set_settings(
     window: Window,
+    state: tauri::State<'_, AppState>,
     presence_ttl_secs: u64,
     presence_scope: settings::PresenceScope,
 ) -> Result<AgentSettings, String> {
     require_dashboard_window(&window)?;
+    // Phase A.6 PR-2: refuse settings mutation in restricted mode.
+    // Settings can WEAKEN the auth posture (TTL up to 1h, scope to
+    // Universal) — the integrity check is exactly meant to defend
+    // against a tampered binary widening the gate.
+    if state.is_restricted() {
+        return Err("agent in restricted mode: 503 INTEGRITY_FAILED".to_string());
+    }
     // Re-gate per-call. Settings writes change the auth posture itself
     // (presence TTL, scope), so they ride on the same Hello-required
     // contract the module-level comment promises for write commands.

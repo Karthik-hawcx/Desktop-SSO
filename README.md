@@ -174,7 +174,7 @@ flowchart LR
 
 **Key boundaries:**
 
-- **Loopback only.** Agent binds `127.0.0.1:4443`; CORS allow-list pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.1 + §8.2.
+- **Loopback only.** Agent binds `127.0.0.1:HAWCX_AGENT_PORT` (default 4443; falls back to an OS-assigned ephemeral port if 4443 is taken on the same machine — see Phase A.6 PR-4 and `port_json.rs`). The chosen port is recorded in `%APPDATA%\Hawcx\agent\port.json` for in-process Tauri-IPC consumers. The loopback bind is the invariant, never `0.0.0.0`. CORS allow-list pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.1 + §8.2.
 - **Hello in the agent process.** The browser never talks to Windows Hello directly. The agent calls `UserConsentVerifier::RequestVerificationAsync` and returns a presence outcome.
 - **UAK never leaves the TPM.** P-256 private key created with NCrypt + `MS_PLATFORM_CRYPTO_PROVIDER`, non-extractable, key-handle re-opened on demand and gated by Hello (`KeyCredentialManager` AES wrap key).
 
@@ -296,16 +296,20 @@ To actually force OTP again: revoke the device server-side via the Hawcx admin c
 
 | Property | Mechanism |
 |---|---|
-| Loopback bind | `127.0.0.1` only; rejects `0.0.0.0`. Spec §4.4.1. |
+| Loopback bind | `127.0.0.1` only; rejects `0.0.0.0`. Default port 4443; falls back to ephemeral if 4443 is taken (FUS multi-user case), with the chosen port recorded in `%APPDATA%\Hawcx\agent\port.json`. Spec §4.4.1. |
 | CORS allow-list | Pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.2. |
 | Self-signed cert | rcgen, 10-year POC validity, manual trust per `DEMO.md`. |
 | UAK at rest | TPM-resident P-256 (NCrypt, MS Platform Crypto Provider). Non-extractable. |
 | UAK use | Gated by Windows Hello via `KeyCredentialManager` AES wrap key. |
 | Legacy Ed25519 keys | DPAPI-wrapped at `%APPDATA%/Hawcx/agent/keys/<sha256(email)>.key`. |
 | Per-Windows-user isolation | DPAPI + Hello + NCrypt all scoped to the signed-in Windows account. Two humans on one PC need two Windows accounts (CLAUDE.md). |
-| Presence cache | 60 s TTL, scoped to `(config_id, email)`. Tunable in `biometric.rs`. |
+| Presence cache | Operator-tunable via the dashboard's Settings tab (default 60s TTL, per-account scope; persisted to `settings.json`). |
+| Self-integrity check | At startup, the agent verifies its own Authenticode signature via `WinVerifyTrust`. On `Tampered`, agent enters restricted mode and Hello-gated handlers refuse with `503 INTEGRITY_FAILED`. (Phase A.6 PR-2.) |
+| Kill-switch advisory | Agent fetches `<base_url>/.well-known/hawcx/advisories.json` on startup; on Hawcx-signed deny-list match for the running version, agent enters restricted mode. (Phase A.6 PR-3.) |
+| FUS / RDP-disconnect | `session_monitor` polls every 60s; on `WTSActive → WTSDisconnected`, eagerly clears wrap + presence caches so a returning user re-prompts Hello. Supervisor respawns the monitor with a 60s backoff on panic and emits Event Log critical so silent watchdog death is observable. (Phase A.6 PR-5.) |
 | Logging discipline | Never logs key bytes, decrypted material, signatures, or full challenges. Spec §4.10. |
 | TPM-less hardware | Returns `502 TPM_REQUIRED` from `/v1/setup_device_full` (Phase A.4). |
+| Event Log channel | Structured events emitted to `Application` channel under source `Hawcx Desktop Agent` for SIEM ingest (IDs 1000–3001 per spec §13.1). |
 | CI hygiene | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, demo contract tests, `@hawcx/core` drift detector. |
 
 ---
@@ -454,7 +458,8 @@ gantt
 | A.3.1 — full byte-exact device challenge | shipped | **on** (then retired by A.4) | Agent computes `keyset` + `hindex` to match SDK byte-for-byte |
 | A.4 — TPM-resident UAK | shipped | **on** | Sole enrollment path. P-256 NCrypt key, Hello-gated. `tpm_available=false` returns 502 `TPM_REQUIRED`. |
 | A.5 — multi-account picker | shipped | **on** | Tray submenu + `/v1/list_accounts` |
-| A.6 — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
+| A.6 (legacy label, retired) — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
+| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24). Next: WiX MSI + EV signing (PR-7/PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
 | A.7 — IDP-side device revoke | not started | — | Would let "Forget" mean "log out everywhere" |
 
 See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.

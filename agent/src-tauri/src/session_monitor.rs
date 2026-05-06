@@ -129,9 +129,53 @@ pub fn should_clear_caches(previous: Option<SessionState>, current: SessionState
 /// returns immediately. The loop survives transient API errors —
 /// `Unknown` doesn't fire a transition because the previous-state
 /// memory is preserved across `Unknown` blips.
+///
+/// **Supervisor.** A bare `tauri::async_runtime::spawn` would drop the
+/// `JoinHandle`, and a panic anywhere in `run_loop` (`unsafe` Windows
+/// API blocks, OOM, future windows-rs version surprises) would kill
+/// the watchdog forever with zero observable signal. The watchdog is
+/// the FUS-disconnect security control PR-5 added; silent death
+/// reintroduces exactly the residual-privilege window the PR was
+/// meant to close. So we wrap `run_loop` in an inner `tokio::spawn`,
+/// `await` its `JoinHandle`, and on `is_panic` we emit an Event Log
+/// Critical (ID 1000 `AgentPanic`) and respawn after a 60s backoff.
+/// `run_loop` itself is an infinite loop, so the only way the inner
+/// task returns is via panic — `Ok(_)` falls through to the same
+/// respawn path with a logged anomaly.
 pub fn spawn_monitor() {
     tauri::async_runtime::spawn(async move {
-        run_loop().await;
+        loop {
+            let handle = tokio::task::spawn(run_loop());
+            match handle.await {
+                Ok(_) => {
+                    tracing::error!(
+                        "session_monitor: run_loop returned unexpectedly; respawning in 60s"
+                    );
+                }
+                Err(e) if e.is_panic() => {
+                    let panic_msg = format!("{:?}", e.into_panic());
+                    crate::eventlog::emit(
+                        crate::eventlog::EventId::AgentPanic,
+                        crate::eventlog::EventSeverity::Critical,
+                        format!(
+                            "session_monitor::run_loop panicked: {panic_msg}; \
+                             respawning in 60s"
+                        ),
+                    );
+                    tracing::error!(
+                        panic = %panic_msg,
+                        "session_monitor: run_loop panicked; respawning in 60s"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "session_monitor: inner task error (cancelled?); respawning in 60s"
+                    );
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
     });
 }
 

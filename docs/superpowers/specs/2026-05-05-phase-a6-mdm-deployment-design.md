@@ -42,7 +42,7 @@ The corollary: a customer pushing an upgrade MSI must keep existing user enrollm
 | **Per-user bootstrap** | **Active Setup.** Microsoft's documented mechanism for "run a one-time per-user setup at first interactive logon"; what Office, Adobe, etc. use. Rejected alternatives in §5. |
 | **MDM target** | ME EC primary; Intune secondary (most Entra-joined customers will have it); pure-GPO third (documented in `docs/DEPLOYMENT.md` once written). |
 | **First-run config** | MSI properties (`HAWCX_BASE_URL`, `HAWCX_CONFIG_ID`) → recorded in `HKLM\SOFTWARE\Hawcx\Agent`. Agent reads from there at startup if env vars unset. ME EC + Intune Win32 apps both support setting MSI properties at deploy time (Intune LoB MSI does NOT — see §9.4). |
-| **Port-conflict fallback** | If `HAWCX_AGENT_PORT` (default 4443) is taken, agent binds ephemeral `127.0.0.1:0`, writes the chosen port + an HMAC tag to `%APPDATA%\Hawcx\agent\port.json`. SDK reads the file and verifies the HMAC against a derived shared secret before connecting. (HMAC defeats the trivial port-redirect attack flagged in review.) |
+| **Port-conflict fallback** | If `HAWCX_AGENT_PORT` (default 4443) is taken, agent binds ephemeral `127.0.0.1:0` and writes the chosen port + cert SHA-256 fingerprint + PID + timestamp to `%APPDATA%\Hawcx\agent\port.json`. **PR-4 deviates from the original HMAC-tag design below** — the HMAC scheme assumed the SDK could compute the tag, but the SDK runs in a browser with zero `KeyCredentialManager` access and so could never compute the HMAC. The `port.json` is now a *discovery manifest* (not an authentication boundary); real authentication happens at TLS handshake when the SDK validates the agent's pinned cert. Implementation in `agent/src-tauri/src/port_json.rs`. |
 | **Firewall exception** | The agent only binds loopback, so OS firewall *should* never see the connection. The MSI installs an explicit `127.0.0.1:4443` (and ephemeral-range) inbound exception anyway — for the EDR vendors who insert themselves between the loopback adapter and the user-mode socket. The exception is a no-op on default Windows. |
 | **MSI-property secrets policy** | **Invariant: MSI properties carry only public, non-secret data** — config ID, base URL, dashboard-enabled flag. A CI lint (`tools/check-msi-properties.ps1`) enforces this on every build by scanning the `.wxs` for any property name in a denylist. Future PRs that try to add a secret to the MSI fail CI loudly. |
 | **Reproducible builds** | **SLSA Build Level 3 target.** Build runs in a hermetic GitHub Actions self-hosted runner (or Azure Pipelines self-hosted) with provenance attestation via `actions/attest-build-provenance`. Same input source + same toolchain pins → byte-identical MSI. Customers (and Hawcx itself) can re-derive the artifact hash. |
@@ -345,6 +345,19 @@ Crowdstrike Falcon, SentinelOne, Microsoft Defender for Endpoint, Symantec Endpo
 - **AppContainer Loopback Exemption:** Windows AppContainer (UWP/Edge/Store apps) blocks loopback by default. The customer must use `CheckNetIsolation.exe LoopbackExempt -a -n=<package family>` to add an exemption if they wrap a Hawcx-protected app in a UWP context. (Earlier draft incorrectly named the flag `EnableLoopback`; the actual mechanism is `LoopbackExempt`.) The Hawcx demo runs in a regular browser tab, not an AppContainer, so this isn't an issue for the SDK side; it's a customer integration concern.
 
 ### 11.3 Port-conflict fallback
+
+> **⚠ Deviation note (PR-4 implementation, ratified 2026-05-05)** — The
+> HMAC tag described below was dropped during implementation. The
+> tag would have required the SDK to derive the same per-user secret
+> via `KeyCredentialManager`, which is unreachable from a browser
+> context (the SDK's runtime). The shipped scheme has only `port`,
+> `pid`, `cert_sha256_hex`, and `issued_at_ms` — see
+> `agent/src-tauri/src/port_json.rs`. Real authentication happens at
+> the TLS handshake when the SDK validates the agent's pinned
+> self-signed cert; the manifest is purely a discovery surface. The
+> body below is preserved for design-evolution context.
+
+
 
 If `127.0.0.1:4443` is taken when the agent starts (default port already used by another app), agent binds ephemeral `127.0.0.1:0`. Writes `%APPDATA%\Hawcx\agent\port.json`:
 ```json

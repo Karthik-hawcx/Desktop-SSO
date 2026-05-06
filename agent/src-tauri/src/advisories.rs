@@ -46,13 +46,25 @@ use thiserror::Error;
 /// old key. Defaults to a single placeholder key for PR-3; the real
 /// ops key is wired in during PR-8 alongside EV cert procurement.
 ///
-/// **Placeholder rationale**: a 32-byte all-zeros public key cannot
-/// verify any real signature (the Ed25519 verify routine will reject
-/// any non-trivial signature against an identity-element pubkey), so
-/// shipping it is functionally equivalent to "advisory channel
-/// disabled." Production builds (PR-8) replace this constant with the
-/// actual ops public key. Until then, the agent still fetches +
-/// parses + signature-checks; deny-list matches just can't fire.
+/// **Placeholder rationale + load-bearing dependency on `verify_strict`**:
+/// `VerifyingKey::from_bytes(&[0u8; 32])` *does* succeed in
+/// ed25519-dalek 2.x — the all-zeros encoding decodes to a low-order
+/// point. The placeholder is therefore present in `trusted_keys()`,
+/// not filtered out. Safety against forged signatures comes
+/// specifically from `verify_strict()` at the verification site
+/// below, which **explicitly rejects low-order public keys** as part
+/// of RFC 8032's strict variant. Plain `verify()` does NOT do this
+/// rejection.
+///
+/// **Maintenance hazard:** if anyone ever swaps `verify_strict` →
+/// `verify` (e.g. for a malleability-tolerant fix, or because clippy
+/// warns about strictness in a future release), the placeholder
+/// pubkey starts accepting forged signatures and the kill-switch
+/// channel becomes a fleet-compromise vector. Production builds
+/// (PR-8) replace this constant with the actual ops public key, at
+/// which point the placeholder concern goes away — but the
+/// `verify_strict` dependency remains permanent. Do not switch to
+/// non-strict verification.
 const TRUSTED_OPS_KEYS_RAW: &[[u8; 32]] = &[
     // PR-3 PLACEHOLDER — see comment above. Rotated to the real ops
     // public key during PR-8.
