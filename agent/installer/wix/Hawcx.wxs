@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Hawcx Desktop Agent MSI installer (Phase A.6 PR-7a — Bare MSI).
+
+  Scope of this WXS:
+    * Per-machine install to "%ProgramFiles%\Hawcx\Desktop Agent\"
+    * One file: hawcx-desktop-agent.exe (Tauri 2 embeds UI + WebView2Loader
+      into the binary; nothing else needs to ship at runtime)
+    * HKLM\SOFTWARE\Hawcx\Agent registry settings, populated from MSI
+      properties at install time (BaseUrl, ConfigId, DashboardEnabled,
+      InstalledVersion).
+    * LaunchConditions enforcing Windows 10 1903+ (build 18362) and an
+      elevated install context.
+    * MajorUpgrade enabled (same product GUID, blocks downgrades).
+
+  Out-of-scope for PR-7a (will land in subsequent PRs):
+    * PR-7b: Active Setup component + hawcx-agent-firstrun.exe + HKCU Run
+      bootstrap.
+    * PR-7c: Scheduled Task install/uninstall + firewall rule + force-purge
+      custom action (HAWCX_PURGE_USER_STATE=1).
+    * PR-8: Authenticode signing + SLSA L3 attestation + SBOM.
+
+  GUIDs are stable across versions — do NOT regenerate them on a routine
+  rebuild. UpgradeCode in particular MUST be the same across all versions
+  of the product so MajorUpgrade can find prior installs to replace.
+
+  Build via ../build.ps1, which expects WiX v6+ on PATH. See that script for
+  the parameterization story (AgentExePath, ProductVersion, etc.) — the
+  preprocessor variables below are all supplied by `wix build -d`.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <Package
+      Name="Hawcx Desktop Agent"
+      Manufacturer="Hawcx Inc."
+      Version="$(var.ProductVersion)"
+      UpgradeCode="3D8E6A4C-5F7B-4F2A-9C1E-7B2D3E4F5A60"
+      Scope="perMachine"
+      InstallerVersion="500">
+
+    <!--
+      Same-product upgrades only. Downgrades blocked with a clear message
+      so admins know to uninstall first. Same-version reinstall is
+      allowed because that's how a corrupt-file repair flow works.
+    -->
+    <MajorUpgrade
+        AllowDowngrades="no"
+        DowngradeErrorMessage="A newer version of [ProductName] is already installed. Uninstall it first or push a higher-version MSI."
+        Schedule="afterInstallExecute"
+        AllowSameVersionUpgrades="yes" />
+
+    <!--
+      Single-file MSI; no external CAB, all payload embedded. Easier
+      for ME EC / Intune / GPO distribution because there's only one
+      blob to track.
+    -->
+    <MediaTemplate EmbedCab="yes" />
+
+    <!--
+      Property defaults. Each MSI property below is also surfaced as a
+      registry value at the same install pass via the Registry component.
+      Customers override at deploy time:
+        msiexec /i hawcx-agent-x.y.z-x64.msi /quiet ^
+          HAWCX_BASE_URL=https://idp.hawcx.com/v1 ^
+          HAWCX_CONFIG_ID=cfg-... ^
+          HAWCX_AGENT_DASHBOARD_ENABLED=1
+    -->
+    <Property Id="HAWCX_BASE_URL" Value="https://idp.hawcx.com/v1" Secure="yes" />
+    <!--
+      No default for HAWCX_CONFIG_ID — the admin MUST pass it on the
+      msiexec command line. An unset Property writes nothing to its
+      registry-bound RegistryValue (the Format string [HAWCX_CONFIG_ID]
+      resolves to empty), which surfaces as "no ConfigId" in the agent's
+      first-launch flow and a clear failure rather than silent
+      misconfiguration. WiX 6+ rejects `Value=""` on Property; an absent
+      attribute is the supported "no default" syntax.
+    -->
+    <Property Id="HAWCX_CONFIG_ID" Secure="yes" />
+    <Property Id="HAWCX_AGENT_DASHBOARD_ENABLED" Value="1" Secure="yes" />
+
+    <!--
+      Read the actual Windows build number out of the registry so we can
+      gate against 1903 (build 18362). VersionNT alone reports 603 for
+      both Win10 and Win11 — useless for fine-grained checks.
+
+      The Launch condition below uses an UNQUOTED integer literal
+      (`>= 18362`) so MSI treats the comparison as numeric, parsing the
+      WINDOWSBUILD Property's REG_SZ string as an integer at compare
+      time. Quoting the literal (`>= "18362"`) would silently do a
+      lexicographic string compare, in which case `'9' > '1'` lets
+      Windows 8.1 (build 9600) and Windows 7 SP1 (build 7601) sneak
+      past the gate. The unquoted-literal pattern is the load-bearing
+      piece — `Type="raw"` is fine for REG_SZ (it returns the bare
+      string with no type prefix); WiX 6 doesn't accept `Type="integer"`
+      for RegistrySearch, only `directory`, `file`, or `raw`.
+    -->
+    <Property Id="WINDOWSBUILD">
+      <RegistrySearch
+          Id="WindowsBuildSearch"
+          Root="HKLM"
+          Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+          Name="CurrentBuildNumber"
+          Type="raw" />
+    </Property>
+
+    <!--
+      LaunchConditions:
+        1. Windows 10 1903+ (build 18362) on fresh install. Skipped on
+           upgrade (Installed=true) because we don't want a user who has
+           the agent already to suddenly fail to upgrade just because
+           their box is one build below the current floor.
+        2. Privileged install context (admin/SYSTEM). MSI's standard
+           Privileged property covers this.
+    -->
+    <Launch
+        Condition="Installed OR (WINDOWSBUILD &gt;= 18362)"
+        Message="[ProductName] requires Windows 10 version 1903 (build 18362) or newer." />
+    <Launch
+        Condition="Privileged"
+        Message="[ProductName] must be installed by an administrator." />
+
+    <!--
+      Directory layout:
+        %ProgramFiles%\Hawcx\Desktop Agent\
+          hawcx-desktop-agent.exe
+    -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="HAWCX_PARENT_DIR" Name="Hawcx">
+        <Directory Id="INSTALLFOLDER" Name="Desktop Agent" />
+      </Directory>
+    </StandardDirectory>
+
+    <!--
+      Components.
+
+      MainAgentExe: the single binary the agent ships as. KeyPath="yes"
+      makes the exe itself the per-machine component identity, which is
+      what MSI repair semantics expect.
+
+      RegistrySettings: HKLM\SOFTWARE\Hawcx\Agent\* values. KeyPath is
+      one of the registry values (the Component must have exactly one
+      KeyPath). InstalledVersion is the natural pick because it's the
+      value MSI repair queries look for first.
+
+      Both components live under INSTALLFOLDER for cleanup-on-uninstall
+      reasons — when the directory is removed, the components attached
+      to it come out too.
+    -->
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+
+      <Component Id="MainAgentExe" Guid="6F2D7E9A-1B3C-4D5E-9F2A-8B4C5D6E7F80">
+        <File
+            Id="HawcxDesktopAgentExe"
+            Name="hawcx-desktop-agent.exe"
+            Source="$(var.AgentExePath)"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="RegistrySettings" Guid="A1B2C3D4-5E6F-7A8B-9C0D-1E2F3A4B5C60">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Hawcx\Agent">
+          <RegistryValue
+              Type="string"
+              Name="BaseUrl"
+              Value="[HAWCX_BASE_URL]" />
+          <RegistryValue
+              Type="string"
+              Name="ConfigId"
+              Value="[HAWCX_CONFIG_ID]" />
+          <RegistryValue
+              Type="integer"
+              Name="DashboardEnabled"
+              Value="[HAWCX_AGENT_DASHBOARD_ENABLED]" />
+          <RegistryValue
+              Type="string"
+              Name="InstalledVersion"
+              Value="$(var.ProductVersion)"
+              KeyPath="yes" />
+        </RegistryKey>
+      </Component>
+
+    </ComponentGroup>
+
+    <Feature Id="ProductFeature" Title="Hawcx Desktop Agent" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+  </Package>
+
+</Wix>

@@ -1,5 +1,16 @@
 # Hawcx Desktop Agent
 
+                                                  
+ ▄▄    ▄▄                                         
+ ██    ██                                         
+ ██    ██   ▄█████▄ ██      ██  ▄█████▄  ▀██  ██▀ 
+ ████████   ▀ ▄▄▄██ ▀█  ██  █▀ ██▀    ▀    ████   
+ ██    ██  ▄██▀▀▀██  ██▄██▄██  ██          ▄██▄   
+ ██    ██  ██▄▄▄███  ▀██  ██▀  ▀██▄▄▄▄█   ▄█▀▀█▄  
+ ▀▀    ▀▀   ▀▀▀▀ ▀▀   ▀▀  ▀▀     ▀▀▀▀▀   ▀▀▀  ▀▀▀ 
+                                                  
+                                                  
+
 _Author: Selva Kumaraswamy, CTO_
 
 A Windows-only desktop daemon that **gates Hawcx authentication on Windows Hello** and owns the device-bound credential in TPM-resident hardware. Replaces the browser-side `@hawcx/core` UAK + ZKA crypto with a Rust agent so a Chrome user gets a sub-3-second biometric login that survives Incognito, browser-profile resets, and IndexedDB wipes.
@@ -416,6 +427,32 @@ npm test                    # contract tests for /oauth2/token wire shape
 
 CI (`.github/workflows/agent-ci.yml`) runs all three on push.
 
+### MSI installer (Phase A.6 PR-7a)
+
+```powershell
+# Prerequisites: .NET 8 SDK + WiX v6+
+dotnet tool install --global wix
+
+# Build the MSI
+pwsh agent\installer\build.ps1 -Version 0.1.0
+# → agent\src-tauri\target\installer\hawcx-agent-0.1.0-x64.msi
+```
+
+The MSI installs `hawcx-desktop-agent.exe` to `%ProgramFiles%\Hawcx\Desktop Agent\`
+and writes `HKLM\SOFTWARE\Hawcx\Agent\{BaseUrl,ConfigId,DashboardEnabled,InstalledVersion}`
+from the corresponding MSI properties. LaunchConditions enforce Windows 10
+1903+ (build 18362) and an admin install context. `MajorUpgrade` is enabled
+with downgrades blocked. Active Setup + firstrun helper (PR-7b), Scheduled
+Task / firewall / force-purge (PR-7c), and Authenticode signing (PR-8) are
+not yet wired — output is unsigned and per-user bootstrap is not automated.
+
+```powershell
+msiexec /i "agent\src-tauri\target\installer\hawcx-agent-0.1.0-x64.msi" /quiet `
+    HAWCX_BASE_URL=https://idp.hawcx.com/v1 `
+    HAWCX_CONFIG_ID=cfg-... `
+    /l*v %TEMP%\hawcx-install.log
+```
+
 ---
 
 ## Phase status
@@ -461,7 +498,7 @@ gantt
 | A.4 — TPM-resident UAK | shipped | **on** | Sole enrollment path. P-256 NCrypt key, Hello-gated. `tpm_available=false` returns 502 `TPM_REQUIRED`. |
 | A.5 — multi-account picker | shipped | **on** | Tray submenu + `/v1/list_accounts` |
 | A.6 (legacy label, retired) — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
-| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24). Next: WiX MSI + EV signing (PR-7/PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
+| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24), heartbeat.json + admin policy regkeys (#26), bare WiX v6 MSI (PR-7a). Next: Active Setup + firstrun helper (PR-7b), Scheduled Task + firewall + force-purge (PR-7c), EV signing + SLSA L3 (PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
 | A.7 — IDP-side device revoke | not started | — | Would let "Forget" mean "log out everywhere" |
 
 See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
