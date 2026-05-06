@@ -96,10 +96,15 @@ pub fn build_response(state: &AppState) -> HealthResponse {
     let last_hello_age_seconds = crate::biometric::last_presence_seconds();
     let ready_to_sign = tpm_available && last_hello_age_seconds.is_some();
 
+    // Phase A.6 PR-6 — same fallback-aware lookup as heartbeat: prefer
+    // the actual bound port over the configured port. Multi-user / FUS
+    // hosts that fell back to ephemeral get the real value here.
+    let bind_port = crate::port_json::bound_port().unwrap_or(state.config.agent_port);
+
     HealthResponse {
         status: "ready",
         version: env!("CARGO_PKG_VERSION"),
-        bind: format!("127.0.0.1:{}", state.config.agent_port),
+        bind: format!("127.0.0.1:{bind_port}"),
         supported_methods: vec![
             "presence_check",
             "authenticate",

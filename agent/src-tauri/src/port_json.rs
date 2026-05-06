@@ -31,11 +31,28 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+/// Process-global record of the actual bound port, set once by
+/// `server::run` after `bind_with_fallback` returns. Heartbeat and
+/// `/v1/health` both read from here so a fallback-to-ephemeral
+/// scenario reports the real port (e.g. `127.0.0.1:63031`) rather
+/// than the configured-but-unbound port. `None` until the server
+/// has bound — callers that read pre-bind get a graceful fallback.
+static BOUND_PORT: OnceLock<u16> = OnceLock::new();
+
+pub fn set_bound_port(port: u16) {
+    let _ = BOUND_PORT.set(port);
+}
+
+pub fn bound_port() -> Option<u16> {
+    BOUND_PORT.get().copied()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortManifest {

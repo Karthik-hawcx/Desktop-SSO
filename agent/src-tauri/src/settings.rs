@@ -168,11 +168,28 @@ pub fn save(new: AgentSettings) -> Result<AgentSettings, SettingsError> {
     Ok(canonical)
 }
 
-fn canonicalize(s: AgentSettings) -> Result<AgentSettings, SettingsError> {
+fn canonicalize(mut s: AgentSettings) -> Result<AgentSettings, SettingsError> {
     if s.presence_ttl_secs > MAX_PRESENCE_TTL_SECS {
         return Err(SettingsError::Validation(format!(
             "presence_ttl_secs must be 0..={MAX_PRESENCE_TTL_SECS}"
         )));
+    }
+    // Phase A.6 PR-6 — admin-imposed cap from
+    // `HKLM\SOFTWARE\Hawcx\Agent\MaxPresenceTtlSecs`. Operator-set
+    // ceiling that trumps whatever the dashboard slider lets the user
+    // pick. Silently clamp on save so the user sees the canonical
+    // value echoed back (vs. surfacing an error — picking 600s when
+    // policy says 60s isn't a config typo, it's a policy gap).
+    if let Some(cap) = crate::admin_policy::max_presence_ttl_secs() {
+        let cap = cap as u64;
+        if s.presence_ttl_secs > cap {
+            tracing::info!(
+                requested = s.presence_ttl_secs,
+                cap,
+                "Clamping presence_ttl_secs to admin-imposed cap (HKLM MaxPresenceTtlSecs)"
+            );
+            s.presence_ttl_secs = cap;
+        }
     }
     Ok(s)
 }

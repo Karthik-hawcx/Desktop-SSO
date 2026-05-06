@@ -22,11 +22,13 @@
 
 use std::path::PathBuf;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Outcome of `verify_self()`. Serialized into `/v1/health` so ops can
 /// see the integrity state without spelunking the Event Log.
-#[derive(Debug, Clone, Serialize)]
+/// `Deserialize` is wired so the heartbeat payload (which embeds this)
+/// can round-trip via JSON in tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum IntegrityStatus {
     /// Signature valid. `thumbprint` is the SHA-1 hex of the leaf

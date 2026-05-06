@@ -60,6 +60,13 @@ pub async fn run(state: AppState) -> Result<(), ServerError> {
         );
     }
 
+    // Phase A.6 PR-6 — record the actual bound port in a process-
+    // global OnceLock so `heartbeat.rs` and `/v1/health` report the
+    // real value (not the configured one) on fallback-to-ephemeral
+    // hosts. Set BEFORE the manifest write so any reader of port.json
+    // can correlate with the bound_port() helper.
+    port_json::set_bound_port(bound_port);
+
     // Write the manifest BEFORE serving so an SDK that boots
     // immediately after agent start finds the file ready.
     let manifest = port_json::PortManifest::new(bound_port, &cert_pem_for_manifest);

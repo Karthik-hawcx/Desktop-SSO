@@ -8,6 +8,7 @@
     windows_subsystem = "windows"
 )]
 
+mod admin_policy;
 mod advisories;
 mod biometric;
 mod config;
@@ -16,6 +17,7 @@ mod dashboard;
 mod error;
 mod eventlog;
 mod handlers;
+mod heartbeat;
 mod idp_client;
 mod integrity;
 mod ncrypt;
@@ -177,6 +179,12 @@ fn main() {
         integrity: Arc::new(integrity),
         restricted_mode: Arc::new(std::sync::atomic::AtomicBool::new(restricted)),
     };
+
+    // Phase A.6 PR-6 — fleet-observability heartbeat. Writes
+    // `%APPDATA%\Hawcx\agent\heartbeat.json` every 60s for ME EC /
+    // Intune / SCCM inventory ingestion. No network by default; the
+    // opt-in `HKLM\...\HeartbeatEndpoint` POST path is stubbed.
+    heartbeat::spawn_heartbeat(app_state.clone());
 
     // Phase A.6 PR-5 — Fast User Switching / RDP-disconnect monitor.
     // Polls the agent's own session state every 60s; on Active →
