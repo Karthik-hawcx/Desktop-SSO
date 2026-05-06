@@ -102,17 +102,25 @@ agent/                          Tauri 2 + Rust desktop daemon
     wix/
       Hawcx.wxs                 MSI source: file install, HKLM keys,
                                 LaunchConditions, Active Setup, Scheduled Task
-                                CustomActions, firewall exception
+                                + force-purge CustomActions, firewall exception
       Hawcx-DesktopAgent.xml    Scheduled-Task definition (Logon trigger +
                                 EventTrigger on EventID 1000 + RestartOnFailure)
       install-task.ps1          Helper invoked by InstallScheduledTask CA;
                                 substitutes INSTALLFOLDER and runs schtasks
+      install-purge-tombstone.ps1   PR-7d: copies purge-helper.exe to
+                                    %ProgramData%\Hawcx\purge\ + writes
+                                    Active Setup entry that survives uninstall
     firstrun/                   `hawcx-agent-firstrun.exe` (PR-7b)
       Cargo.toml                Standalone crate (NOT a workspace member)
       src/main.rs               Per-user bootstrap: HKCU Run, FirstRunMs,
                                 spawn agent w/ CREATE_BREAKAWAY_FROM_JOB,
                                 audit log to %LOCALAPPDATA%\Hawcx\agent\firstrun.log
-    build.ps1                   Orchestrator: cargo build --release ×2 + wix build
+    purge-helper/               `hawcx-agent-purge-helper.exe` (PR-7d)
+      Cargo.toml                Standalone crate (separate dep closure)
+      src/main.rs               Per-user state wipe: HKCU\SOFTWARE\Hawcx\Agent,
+                                HKCU\Run\HawcxAgent, %APPDATA%\Hawcx\agent,
+                                %LOCALAPPDATA%\Hawcx\agent
+    build.ps1                   Orchestrator: cargo build --release ×3 + wix build
 
 sdk-wrapper/                    TypeScript module loaded by the demo browser
   src/
@@ -442,7 +450,7 @@ npm test                    # contract tests for /oauth2/token wire shape
 
 CI (`.github/workflows/agent-ci.yml`) runs all three on push.
 
-### MSI installer (Phase A.6 PR-7a + PR-7b + PR-7c)
+### MSI installer (Phase A.6 PR-7a + PR-7b + PR-7c + PR-7d)
 
 ```powershell
 # Prerequisites: .NET 8 SDK + WiX v6 + WiX firewall/util extensions +
@@ -482,6 +490,35 @@ appends one line to `%LOCALAPPDATA%\Hawcx\agent\firstrun.log` (last 50
 entries retained). The helper is idempotent — re-invocations after
 `FirstRunMs` is set are a no-op recorded as `skipped:already-bootstrapped`
 in the audit log.
+
+**Force-purge (PR-7d).** Default uninstall PRESERVES per-user state
+(`%APPDATA%\Hawcx\agent\`, `HKCU\SOFTWARE\Hawcx\Agent\`, the HKCU
+Run-key) per spec §7.3 — uninstalls are often a precursor to reinstall
+with different config, and wiping user enrollments would force every
+user to re-enroll via email-OTP at fleet scale. Operators who need a
+true wipe pass `HAWCX_PURGE_USER_STATE=1` on the uninstall cmdline:
+
+```powershell
+msiexec /x {HAWCX-AGENT-PRODUCT-CODE} /quiet HAWCX_PURGE_USER_STATE=1
+```
+
+Mechanics: a `WritePurgeTombstone` deferred CustomAction copies
+`hawcx-agent-purge-helper.exe` from `INSTALLFOLDER` to
+`%ProgramData%\Hawcx\purge\` (a survival path the MSI uninstall
+doesn't manage) and writes a new Active Setup entry pointing at
+the copy. The MSI uninstall continues normally (removes Program
+Files, HKLM keys, the firstrun Active Setup entry, the task, the
+firewall rule); the purge tombstone survives. On each interactive
+user's next logon, Active Setup runs the helper which wipes
+HKCU\SOFTWARE\Hawcx\Agent + HKCU\Run\HawcxAgent + %APPDATA%\Hawcx\agent
++ %LOCALAPPDATA%\Hawcx\agent. The helper logs an outcome line to
+`%LOCALAPPDATA%\Hawcx\agent\purge.log` BEFORE wiping the directory.
+`KeyCredentialManager` credentials named `Hawcx:<sha>` are left
+intact (no admin API to enumerate-and-delete them from a SYSTEM
+context); a user who wants a truly-clean slate can remove them via
+Settings → Sign-in options. Caveat: don't reinstall before all users
+have logged in to consume the tombstone — concurrent firstrun + purge
+on the same logon can race.
 
 **Supervision: Scheduled Task + firewall (PR-7c).** The MSI also registers
 the `Hawcx\Hawcx Desktop Agent` Scheduled Task (per spec §4.4) and a
@@ -553,7 +590,7 @@ gantt
 | A.4 — TPM-resident UAK | shipped | **on** | Sole enrollment path. P-256 NCrypt key, Hello-gated. `tpm_available=false` returns 502 `TPM_REQUIRED`. |
 | A.5 — multi-account picker | shipped | **on** | Tray submenu + `/v1/list_accounts` |
 | A.6 (legacy label, retired) — Hello-bound TpmKeyStore | shipped | **on** | DPAPI fallback retained for hosts without `KeyCredentialManager` |
-| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24), heartbeat.json + admin policy regkeys (#26), bare WiX v6 MSI (#27), Active Setup + firstrun helper (#28), Scheduled Task + firewall (PR-7c). Next: force-purge custom action (PR-7d), EV signing + SLSA L3 (PR-8). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
+| Phase A.6 — Enterprise MDM deployment | in progress | — | Foundation PRs landed: schema-versioned records (#20), self-integrity + Event Log channel + restricted mode (#21), kill-switch advisory channel (#22), port-conflict fallback + `port.json` (#23), FUS / RDP-disconnect session monitor with respawn-on-panic supervisor (#24), heartbeat.json + admin policy regkeys (#26), bare WiX v6 MSI (#27), Active Setup + firstrun helper (#28), Scheduled Task + firewall (#29), force-purge custom action (PR-7d). Next: EV signing + SLSA L3 (PR-8), verification matrix (PR-9), final documentation set (PR-10). Spec at [`docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md`](docs/superpowers/specs/2026-05-05-phase-a6-mdm-deployment-design.md). |
 | A.7 — IDP-side device revoke | not started | — | Would let "Forget" mean "log out everywhere" |
 
 See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.

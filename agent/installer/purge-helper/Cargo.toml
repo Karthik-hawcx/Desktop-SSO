@@ -1,0 +1,35 @@
+[package]
+name = "hawcx-agent-purge-helper"
+version = "0.1.0"
+description = "Per-user state purge helper for Hawcx Desktop Agent — fires after forced uninstall to wipe HKCU + AppData state"
+authors = ["Hawcx Engineering"]
+license = "Proprietary"
+edition = "2021"
+rust-version = "1.77"
+
+[[bin]]
+name = "hawcx-agent-purge-helper"
+path = "src/main.rs"
+
+[dependencies]
+# Same minimal-dep posture as the firstrun helper. Every dep here gets
+# reviewed by anyone touching the post-uninstall purge path.
+
+# Windows FFI: registry deletion (RegDeleteKeyExW + RegDeleteValueW).
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+] }
+
+# Path resolution for %APPDATA% / %LOCALAPPDATA% — same crate the
+# main agent uses, keeps directory semantics consistent.
+dirs = "5"
+
+[profile.release]
+# Same cold-path-once-per-user posture as the firstrun helper. LTO +
+# strip + abort for the smallest possible binary.
+strip = true
+lto = "fat"
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

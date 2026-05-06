@@ -322,6 +322,42 @@
             KeyPath="yes" />
       </Component>
 
+      <!--
+        Phase A.6 PR-7d — force-purge helper + tombstone script.
+
+        These two files ship to INSTALLFOLDER alongside the agent and
+        firstrun helper. They're invoked ONLY during a forced uninstall
+        (`msiexec /x ... HAWCX_PURGE_USER_STATE=1`) by the
+        `WritePurgeTombstone` deferred CustomAction declared further
+        down. The CA copies the helper exe to `%ProgramData%\Hawcx\
+        purge\` (a survival path the MSI uninstall doesn't manage) and
+        writes a new Active Setup entry pointing at the copy. After the
+        MSI uninstall removes Program Files\Hawcx, the survival copy +
+        Active Setup entry remain ready to fire on each user's next
+        logon, where the helper wipes HKCU\SOFTWARE\Hawcx\Agent +
+        HKCU\Run\HawcxAgent + %APPDATA%\Hawcx\agent + %LOCALAPPDATA%\
+        Hawcx\agent.
+
+        Per spec §7.3: per-user state is PRESERVED on default uninstall;
+        force-purge is the explicit opt-out for fleet-wide rollouts that
+        need every user to start fresh on the next login.
+      -->
+      <Component Id="PurgeHelperExe" Guid="A2D5C8F1-3E7B-4F2D-B9A4-7C5E1F8A3B60">
+        <File
+            Id="HawcxAgentPurgeHelperExe"
+            Name="hawcx-agent-purge-helper.exe"
+            Source="$(var.PurgeHelperExePath)"
+            KeyPath="yes" />
+      </Component>
+
+      <Component Id="PurgeTombstoneScript" Guid="5F8B2D4A-9C1E-4A7F-B3D6-2E5C8F1A4B70">
+        <File
+            Id="HawcxInstallPurgeTombstoneScript"
+            Name="install-purge-tombstone.ps1"
+            Source="$(var.InstallPurgeTombstoneScriptPath)"
+            KeyPath="yes" />
+      </Component>
+
       <Component Id="FirewallRule" Guid="6C9D3F8E-2A1B-4F5C-A7E1-9B4D2C5F6A70">
         <RegistryKey Root="HKLM" Key="SOFTWARE\Hawcx\Agent\Firewall">
           <!--
@@ -425,6 +461,42 @@
         Impersonate="no"
         Return="ignore" />
 
+    <!--
+      Phase A.6 PR-7d — force-purge tombstone CustomAction.
+
+      Fires only when admin uninstalls with `HAWCX_PURGE_USER_STATE=1`
+      AND `REMOVE=ALL` AND `NOT UPGRADINGPRODUCTCODE`. Same script
+      invocation pattern as InstallScheduledTask above (PowerShell
+      with `-File` + `[INSTALLFOLDER]` argument; the script's
+      `TrimEnd('\\','"')` handles both the trailing backslash and
+      the CommandLineToArgvW edge case where `\"` becomes a literal
+      quote). The script copies hawcx-agent-purge-helper.exe to
+      `%ProgramData%\Hawcx\purge\` and registers a new Active Setup
+      entry with subkey GUID `{8E3D9F1A-...}`, separate from the
+      firstrun ComponentID `{4F8B5A2D-...}`. Both Active Setup
+      entries can coexist on the same machine without colliding.
+
+      Sequenced BEFORE RemoveFiles so hawcx-agent-purge-helper.exe is
+      still on disk to be copied. Return="check" so a copy/registry
+      failure rolls back the uninstall — better to leave the
+      previous install intact than half-uninstall with no purge
+      plumbing in place.
+
+      `HAWCX_PURGE_USER_STATE` is declared as a Property below so
+      MSI accepts it on the cmdline; it's also added to
+      SecureCustomProperties (auto, since it appears in a deferred
+      CA's CustomActionData chain) so it survives elevation.
+    -->
+    <Property Id="HAWCX_PURGE_USER_STATE" Secure="yes" />
+
+    <CustomAction
+        Id="WritePurgeTombstone"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -NoProfile -ExecutionPolicy Bypass -File &quot;[#HawcxInstallPurgeTombstoneScript]&quot; &quot;[INSTALLFOLDER]&quot;"
+        Execute="deferred"
+        Impersonate="no"
+        Return="check" />
+
     <InstallExecuteSequence>
       <!--
         Sequence the install CA AFTER InstallFiles so the XML is on
@@ -459,6 +531,19 @@
       <Custom Action="UninstallScheduledTask"
               Before="RemoveFiles"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+
+      <!--
+        Force-purge tombstone — fires before UninstallScheduledTask
+        (which runs Before="RemoveFiles"). We sequence this CA
+        also Before="RemoveFiles" but conditioned on the explicit
+        opt-in property. Same `NOT UPGRADINGPRODUCTCODE` guard so
+        the upgrade-leg uninstall doesn't accidentally drop a
+        tombstone that would purge the new install's per-user
+        state on next logon.
+      -->
+      <Custom Action="WritePurgeTombstone"
+              Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND HAWCX_PURGE_USER_STATE=&quot;1&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
   </Package>

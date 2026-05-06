@@ -1,4 +1,4 @@
-# Hawcx Desktop Agent MSI build orchestrator (Phase A.6 PR-7a + PR-7b).
+# Hawcx Desktop Agent MSI build orchestrator (Phase A.6 PR-7a + PR-7b + PR-7c + PR-7d).
 #
 # What this does, end-to-end:
 #   1. Builds the agent in release mode via `cargo build --release` against
@@ -36,7 +36,6 @@
 #
 # Out-of-scope for now (will land in subsequent PRs):
 #   * Authenticode signing (PR-8). Output here is unsigned.
-#   * Scheduled Task + firewall rule + force-purge custom action (PR-7c).
 #
 # Running this script does not interfere with `cargo tauri dev` or the
 # day-to-day dev loop — it builds into target/release/, parallel to debug/.
@@ -54,9 +53,12 @@ $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Path
 $InstallerDir = $ScriptDir
 $AgentRoot    = Resolve-Path (Join-Path $ScriptDir "..\src-tauri")
 $FirstrunRoot = Resolve-Path (Join-Path $ScriptDir "firstrun")
-$WxsPath              = Join-Path $InstallerDir "wix\Hawcx.wxs"
-$TaskXmlPath          = Join-Path $InstallerDir "wix\Hawcx-DesktopAgent.xml"
-$InstallTaskScriptPath = Join-Path $InstallerDir "wix\install-task.ps1"
+$WxsPath                       = Join-Path $InstallerDir "wix\Hawcx.wxs"
+$TaskXmlPath                   = Join-Path $InstallerDir "wix\Hawcx-DesktopAgent.xml"
+$InstallTaskScriptPath         = Join-Path $InstallerDir "wix\install-task.ps1"
+$InstallPurgeTombstoneScriptPath = Join-Path $InstallerDir "wix\install-purge-tombstone.ps1"
+$PurgeHelperRoot               = Resolve-Path (Join-Path $ScriptDir "purge-helper")
+$PurgeHelperExe                = Join-Path $PurgeHelperRoot "target\release\hawcx-agent-purge-helper.exe"
 $OutputDir    = Join-Path $AgentRoot "target\installer"
 $MsiPath      = Join-Path $OutputDir "hawcx-agent-$Version-x64.msi"
 $AgentExe     = Join-Path $AgentRoot    "target\release\hawcx-desktop-agent.exe"
@@ -93,7 +95,7 @@ Write-Host "==> Using WiX: $WixExe" -ForegroundColor Green
 Write-Host ""
 
 # Step 1: cargo build --release for the main agent.
-Write-Host "==> Step 1/3: cargo build --release (main agent)" -ForegroundColor Cyan
+Write-Host "==> Step 1/4: cargo build --release (main agent)" -ForegroundColor Cyan
 Push-Location $AgentRoot
 try {
     & cargo build --release
@@ -116,7 +118,7 @@ Write-Host ""
 # dependency closure visibly tiny + lets the helper's release profile
 # (LTO/strip/abort-on-panic) diverge from the main agent's without
 # affecting the agent build's iteration time.
-Write-Host "==> Step 2/3: cargo build --release (firstrun helper)" -ForegroundColor Cyan
+Write-Host "==> Step 2/4: cargo build --release (firstrun helper)" -ForegroundColor Cyan
 Push-Location $FirstrunRoot
 try {
     & cargo build --release
@@ -134,8 +136,30 @@ if (-not (Test-Path $FirstrunExe)) {
 Write-Host "    Built: $FirstrunExe ($([math]::Round((Get-Item $FirstrunExe).Length / 1KB, 0)) KB)"
 Write-Host ""
 
-# Step 3: wix build.
-Write-Host "==> Step 3/3: wix build (Hawcx.wxs -> $MsiPath)" -ForegroundColor Cyan
+# Step 3: cargo build --release for the purge helper (PR-7d).
+# Same standalone-crate posture as firstrun. The exe gets installed
+# alongside the agent in INSTALLFOLDER; on a forced uninstall the
+# WritePurgeTombstone CA copies it to %ProgramData% for survival.
+Write-Host "==> Step 3/4: cargo build --release (purge helper)" -ForegroundColor Cyan
+Push-Location $PurgeHelperRoot
+try {
+    & cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo build --release (purge helper) failed (exit $LASTEXITCODE)"
+    }
+}
+finally {
+    Pop-Location
+}
+
+if (-not (Test-Path $PurgeHelperExe)) {
+    throw "Expected purge helper not found at $PurgeHelperExe after cargo build."
+}
+Write-Host "    Built: $PurgeHelperExe ($([math]::Round((Get-Item $PurgeHelperExe).Length / 1KB, 0)) KB)"
+Write-Host ""
+
+# Step 4: wix build.
+Write-Host "==> Step 4/4: wix build (Hawcx.wxs -> $MsiPath)" -ForegroundColor Cyan
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
 & $WixExe build `
@@ -144,8 +168,10 @@ New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     -ext WixToolset.Util.wixext `
     -d "AgentExePath=$AgentExe" `
     -d "FirstrunExePath=$FirstrunExe" `
+    -d "PurgeHelperExePath=$PurgeHelperExe" `
     -d "TaskXmlPath=$TaskXmlPath" `
     -d "InstallTaskScriptPath=$InstallTaskScriptPath" `
+    -d "InstallPurgeTombstoneScriptPath=$InstallPurgeTombstoneScriptPath" `
     -d "ProductVersion=$Version" `
     -out $MsiPath `
     $WxsPath
