@@ -50,6 +50,118 @@ jobs:
       - name: cargo test
         run: cargo test --all-targets
 
+  # Phase A.6 PR-1 of the TDD retrofit — coverage measurement only. No
+  # test additions and no enforcement gate; this job exists to give
+  # subsequent PRs (firstrun + purge-helper unit tests, WiX XML
+  # validation tests) a baseline + visibility. Future PRs may add a
+  # `--fail-under` threshold on a per-crate basis.
+  #
+  # Scope: cargo-llvm-cov for all three Rust crates; vitest --coverage
+  # for sdk-wrapper; node --test --experimental-test-coverage for
+  # demo-app. Each step uploads its lcov to GitHub artifacts so a
+  # reviewer can pull the report locally (no Codecov / Coveralls
+  # dependency — no external secret required).
+  coverage:
+    name: coverage (rust + js)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    needs: [rust, demo]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (+ llvm-tools-preview for instrumentation)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry + targets (all 3 crates)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            agent/src-tauri -> target
+            agent/installer/firstrun -> target
+            agent/installer/purge-helper -> target
+
+      - name: Install cargo-llvm-cov (cached binary install)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: cargo llvm-cov — agent/src-tauri (main agent)
+        shell: pwsh
+        working-directory: agent/src-tauri
+        run: |
+          cargo llvm-cov --all-targets --lcov --output-path ../../coverage-src-tauri.lcov
+          cargo llvm-cov report --summary-only
+
+      - name: cargo llvm-cov — agent/installer/firstrun
+        shell: pwsh
+        working-directory: agent/installer/firstrun
+        run: |
+          cargo llvm-cov --all-targets --lcov --output-path ../../../coverage-firstrun.lcov
+          cargo llvm-cov report --summary-only
+
+      - name: cargo llvm-cov — agent/installer/purge-helper
+        shell: pwsh
+        working-directory: agent/installer/purge-helper
+        run: |
+          cargo llvm-cov --all-targets --lcov --output-path ../../../coverage-purge-helper.lcov
+          cargo llvm-cov report --summary-only
+
+      - name: Install Node (for JS coverage steps below)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: demo-app — c8 wrapping node --test (lcov)
+        shell: pwsh
+        working-directory: demo-app
+        run: |
+          npm install --no-audit --no-fund 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            npm install --no-audit --no-fund --legacy-peer-deps
+          }
+          # c8 is the standard portable lcov wrapper for Node 18-22+.
+          # Node's built-in --test-coverage-reporter=lcov requires
+          # Node 22.5+; CI is on Node 20. c8 works on either.
+          npm install --no-save --no-audit --no-fund c8
+          # `node --test <dir>` discovers test files automatically and
+          # works across shells. The previous form `lib/*.test.js`
+          # depended on shell glob expansion — fine on bash but pwsh
+          # (this job's shell on windows-latest) passes the literal
+          # `lib/*.test.js` to node and fails with "Could not find
+          # 'D:\...\lib\*.test.js'".
+          npx c8 --reporter=lcov --reporter=text --report-dir=../coverage-demo-app node --test lib/
+
+      - name: sdk-wrapper — vitest --coverage (lcov)
+        shell: pwsh
+        working-directory: sdk-wrapper
+        run: |
+          npm install --no-audit --no-fund 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            npm install --no-audit --no-fund --legacy-peer-deps
+          }
+          # @vitest/coverage-v8 has to be present; if it's not in
+          # devDependencies yet we install it here so the workflow is
+          # self-contained until PR-2 adds it to package.json.
+          npm install --no-save --no-audit --no-fund @vitest/coverage-v8
+          npx vitest run --coverage --coverage.reporter=lcov --coverage.reportsDirectory=../coverage-sdk-wrapper
+
+      - name: Upload coverage reports as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: |
+            coverage-src-tauri.lcov
+            coverage-firstrun.lcov
+            coverage-purge-helper.lcov
+            coverage-demo-app/lcov.info
+            coverage-sdk-wrapper/lcov.info
+          if-no-files-found: warn
+          retention-days: 14
+
   demo:
     name: demo contract tests
     runs-on: ubuntu-latest

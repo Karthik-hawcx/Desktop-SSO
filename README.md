@@ -450,6 +450,40 @@ npm test                    # contract tests for /oauth2/token wire shape
 
 CI (`.github/workflows/agent-ci.yml`) runs all three on push.
 
+### Code coverage (Phase A.6 PR-1 of the TDD retrofit)
+
+CI measures line coverage for every Rust crate + JS package on every
+pull request and uploads `lcov.info` files as a `coverage-lcov`
+artifact. No threshold gate yet — the job runs after `cargo test` and
+`npm test` succeed and is purely informational while we ratchet up
+coverage on `agent/installer/firstrun` (14 tests today, from PR-3 of
+the TDD retrofit) and `agent/installer/purge-helper` (13 tests today,
+from PR-4).
+
+To run coverage locally:
+
+```powershell
+# Rust (per crate)
+cargo install cargo-llvm-cov --locked
+cd agent\src-tauri
+cargo llvm-cov --all-targets --html        # writes target\llvm-cov\html\
+cargo llvm-cov report --summary-only       # prints a one-line summary
+
+# JS — demo-app
+# `node --test lib/` (directory) discovers `*.test.{cjs,mjs,js}`
+# automatically and works on bash + pwsh + cmd. `lib/*.test.js`
+# only works in shells that expand the glob (bash, fish); pwsh
+# passes the literal pattern to node which then fails with
+# "Could not find 'lib/*.test.js'".
+cd demo-app
+npx c8 --reporter=lcov --reporter=text node --test lib/
+
+# JS — sdk-wrapper
+cd sdk-wrapper
+npm install --no-save @vitest/coverage-v8
+npx vitest run --coverage
+```
+
 ### MSI installer (Phase A.6 PR-7a + PR-7b + PR-7c + PR-7d)
 
 ```powershell
