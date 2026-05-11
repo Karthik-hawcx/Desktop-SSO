@@ -252,18 +252,12 @@ fn append_audit_log(outcome: &PurgeOutcome) -> Result<(), String> {
     // Read existing tail. After the surrounding `run()` wipe the
     // file is gone, so this returns "" — fine, we just write the
     // current line. On a re-purge cycle (machine reinstalled and
-    // purged again) prior entries are preserved here.
+    // purged again) prior entries are preserved here. The pure
+    // rotation logic lives in `rotate_log_entries` so it can be
+    // unit-tested without a real filesystem; see the
+    // `#[cfg(test)] mod tests` block at the bottom of this file.
     let existing = fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<&str> = existing.lines().collect();
-    while lines.len() >= PURGE_LOG_RETAIN {
-        lines.remove(0);
-    }
-    let mut output = String::new();
-    for l in &lines {
-        output.push_str(l);
-        output.push('\n');
-    }
-    output.push_str(&line);
+    let output = rotate_log_entries(&existing, &line, PURGE_LOG_RETAIN);
 
     let tmp = path.with_extension("log.tmp");
     {
@@ -301,5 +295,189 @@ fn format_outcome(o: &PurgeOutcome) -> String {
             )
         }
         PurgeOutcome::IntegrityFailed(e) => format!("integrity-failed: {e}"),
+    }
+}
+
+/// Compose the bytes that should replace the audit-log file on the
+/// next write. Mirrors the firstrun helper's `rotate_log_entries` —
+/// both crates ship their own copy rather than depend on a shared
+/// crate so each stays independently buildable / signable / auditable.
+/// See `agent/installer/firstrun/src/main.rs::rotate_log_entries` for
+/// the same logic; behavior must stay byte-equivalent across the two
+/// or audit-log inspectors will see asymmetric histories.
+///
+/// `retain == 0` is clamped to 1: `usize >= 0` is always true, so
+/// without the clamp the `while` loop would run forever. The clamp
+/// runs in both debug and release builds.
+fn rotate_log_entries(existing: &str, new_line: &str, retain: usize) -> String {
+    let retain = retain.max(1);
+    let mut lines: Vec<&str> = existing.lines().collect();
+    while lines.len() >= retain {
+        lines.remove(0);
+    }
+    let mut output = String::new();
+    for l in &lines {
+        output.push_str(l);
+        output.push('\n');
+    }
+    output.push_str(new_line);
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- rotate_log_entries ---------------------------------------
+    // Same shape as firstrun's identical helper. Small-cap unit tests
+    // (retain=2, 3) exercise the rotation algorithm at compact
+    // boundaries; the `under_cap` / `empty_existing` tests that use
+    // the production cap bind to PURGE_LOG_RETAIN so they auto-track
+    // any future change to the constant.
+
+    #[test]
+    fn rotate_log_entries_empty_existing_returns_just_new_line() {
+        let out = rotate_log_entries("", "1700000000\t0.1.0\tsuccess\n", PURGE_LOG_RETAIN);
+        assert_eq!(out, "1700000000\t0.1.0\tsuccess\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_under_cap_appends_without_dropping() {
+        let existing = "1\ta\tx\n2\tb\ty\n3\tc\tz\n";
+        let out = rotate_log_entries(existing, "4\td\tw\n", PURGE_LOG_RETAIN);
+        assert_eq!(out, "1\ta\tx\n2\tb\ty\n3\tc\tz\n4\td\tw\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_at_cap_minus_one_keeps_all_plus_new() {
+        // retain=3: existing 2 lines + new 1 line = 3 — no drops.
+        let existing = "old1\nold2\n";
+        let out = rotate_log_entries(existing, "new\n", 3);
+        assert_eq!(out, "old1\nold2\nnew\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_at_cap_drops_oldest() {
+        // retain=3, existing already at retain — drop oldest, keep
+        // the two newest existing lines + append the new one.
+        let existing = "old1\nold2\nold3\n";
+        let out = rotate_log_entries(existing, "new\n", 3);
+        assert_eq!(out, "old2\nold3\nnew\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_well_over_cap_keeps_only_last_retain() {
+        // retain=2, existing 5 lines [a, b, c, d, e]. Drops OLDEST
+        // (a..d) until `retain - 1 = 1` line remains — the newest
+        // existing line `e` — then appends `f`. Final = [e, f].
+        let existing = "a\nb\nc\nd\ne\n";
+        let out = rotate_log_entries(existing, "f\n", 2);
+        assert_eq!(out, "e\nf\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_existing_without_trailing_newline_still_rotates() {
+        // The temp+rename writer in `append_audit_log` is atomic —
+        // a crash mid-write leaves either the prior complete file
+        // or the new complete file, never a partial. This test
+        // exists to keep `rotate_log_entries` robust against arbitrary
+        // `&str` inputs regardless of who produced them (e.g., an
+        // operator manually editing purge.log).
+        let existing = "old1\nold2";
+        let out = rotate_log_entries(existing, "new\n", PURGE_LOG_RETAIN);
+        assert_eq!(out, "old1\nold2\nnew\n");
+    }
+
+    #[test]
+    fn rotate_log_entries_clamps_retain_zero_to_one_instead_of_looping_forever() {
+        // `usize >= 0` is always true, so the original `while
+        // lines.len() >= retain` loop would never terminate if a
+        // caller ever passed `retain == 0`. Always-clamp to 1 in
+        // both debug and release builds.
+        let existing = "a\nb\nc\n";
+        let out = rotate_log_entries(existing, "d\n", 0);
+        assert_eq!(out, "d\n");
+    }
+
+    // ---- format_outcome -------------------------------------------
+    // The audit log + `main()`'s eprintln on log-write failure both
+    // depend on these exact strings (this crate's eprintln lives in
+    // `main()`, not `run()` — `run()` here returns the `PurgeOutcome`
+    // by value and `main()` is the one that calls `append_audit_log`).
+    // Future maintainers grepping `purge.log` for "partial-success:"
+    // or "integrity-failed:" depend on stable wording.
+
+    #[test]
+    fn format_outcome_success() {
+        assert_eq!(format_outcome(&PurgeOutcome::Success), "success");
+    }
+
+    #[test]
+    fn format_outcome_integrity_failed_includes_reason() {
+        let s = format_outcome(&PurgeOutcome::IntegrityFailed("bad thumbprint".to_string()));
+        assert_eq!(s, "integrity-failed: bad thumbprint");
+    }
+
+    #[test]
+    fn format_outcome_partial_success_with_errors() {
+        let errs = vec![
+            "HKCU\\Run: 0x05".to_string(),
+            "APPDATA wipe: locked".to_string(),
+        ];
+        let s = format_outcome(&PurgeOutcome::PartialSuccess(errs));
+        assert_eq!(
+            s,
+            "partial-success: 2 errors: HKCU\\Run: 0x05; APPDATA wipe: locked"
+        );
+    }
+
+    #[test]
+    fn format_outcome_partial_success_with_no_errors_shows_zero_count() {
+        // Edge case: PartialSuccess constructed with an empty Vec
+        // (defensive — `run()` doesn't currently produce this, but
+        // a future refactor might). Output should still be parseable
+        // by grep (`partial-success:` token survives).
+        let s = format_outcome(&PurgeOutcome::PartialSuccess(Vec::new()));
+        assert_eq!(s, "partial-success: 0 errors: ");
+    }
+
+    // ---- audit_log_path ------------------------------------------
+    // The path is constructed from `dirs::data_local_dir()`, which
+    // resolves to %LOCALAPPDATA% on Windows and ~/.local/share on
+    // Linux. CI's Rust job runs on `windows-latest` (the Ubuntu CI
+    // job only touches demo-app, not this crate), but the
+    // path-suffix invariant holds on both. We assert just the
+    // 3-segment suffix (`Hawcx/agent/purge.log`).
+
+    #[test]
+    fn audit_log_path_ends_with_correct_relative_segments() {
+        let path = audit_log_path().expect("LOCALAPPDATA should resolve in any test env");
+        let components: Vec<_> = path
+            .components()
+            .rev()
+            .take(3)
+            .map(|c| c.as_os_str().to_owned())
+            .collect();
+        // Reversed: [purge.log, agent, Hawcx]
+        assert_eq!(components[0], "purge.log");
+        assert_eq!(components[1], "agent");
+        assert_eq!(components[2], "Hawcx");
+    }
+
+    // ---- PurgeOutcome Debug ---------------------------------------
+    // `main()`'s eprintln on log-write failure uses `{outcome:?}`.
+    // Grep-stability matters — assert each variant name appears.
+
+    #[test]
+    fn purge_outcome_debug_contains_variant_name() {
+        let s = format!("{:?}", PurgeOutcome::IntegrityFailed("x".to_string()));
+        assert!(s.contains("IntegrityFailed"), "Debug output was {s:?}");
+        let s = format!(
+            "{:?}",
+            PurgeOutcome::PartialSuccess(vec!["err".to_string()])
+        );
+        assert!(s.contains("PartialSuccess"), "Debug output was {s:?}");
+        let s = format!("{:?}", PurgeOutcome::Success);
+        assert!(s.contains("Success"), "Debug output was {s:?}");
     }
 }
