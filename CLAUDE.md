@@ -346,6 +346,115 @@ binary is older than the CSS, that's the whole story — rebuild.
 
 ---
 
+## Testing & TDD discipline
+
+For new code: write the test first. Watch it fail. Then write
+just enough to make it pass. The red-green-refactor cycle is
+non-negotiable for new helpers, new handlers, and bug fixes —
+"I'll add the test after" produces tests that pass immediately
+and prove nothing. Tests-after for existing untested code is
+acceptable when retrofitting (PR-3/PR-4 of the TDD retrofit
+thread did this for `agent/installer/firstrun` + `agent/installer/
+purge-helper`), but it must use the same red-green dance via a
+temporary breaking change to confirm the test would actually
+catch the regression.
+
+**Where tests live:**
+
+- Inline `#[cfg(test)] mod tests { ... }` blocks at the bottom of
+  individual `.rs` files in `agent/src-tauri/src/` — that's where
+  the bulk of the main agent's unit tests live (admin_policy.rs,
+  storage.rs, zka.rs, session_monitor.rs, etc.). The CI rust job
+  picks these up via `cargo test --all-targets` from
+  `working-directory: agent/src-tauri`.
+- `agent/src-tauri/tests/` for integration tests against the agent
+  binary (currently just `wix_task_xml.rs`, added by TDD-retrofit
+  PR-2). Same CI job picks these up.
+- `agent/installer/firstrun/src/main.rs` + `agent/installer/
+  purge-helper/src/main.rs` each have a `#[cfg(test)] mod tests`
+  block at the bottom. These **are not yet wired into agent-ci.yml**
+  — see the CI-gap note in `CHANGELOG.md` added in TDD-retrofit
+  PR-4. PR-1 (`feat/a6-coverage-tooling` branch — pending PAT
+  scope refresh) lands a per-crate `cargo llvm-cov` job that runs
+  all three Rust crates' tests + emits lcov coverage reports.
+- `sdk-wrapper/src/*.test.ts` (vitest) and
+  `demo-app/lib/*.test.js` (node `--test`) for the JS surface.
+
+**Extract pure helpers from FFI/IO-bound code so they're testable.**
+The firstrun and purge-helper crates both extracted
+`rotate_log_entries(existing, new_line, retain) -> String` out of
+`append_audit_log` for this reason — the rotation algorithm is
+pure data manipulation; the surrounding `fs::write` + `fs::rename`
+is what makes it untestable at unit level.
+
+When extraction isn't enough — when the unit you want to test IS
+the FFI boundary — the pattern that wins is a trait + a mock
+implementation. The main agent uses this for NCrypt:
+`agent/src-tauri/src/ncrypt/` defines an `NCryptBackend` trait,
+`real.rs` is the production Microsoft-Platform-Crypto-Provider
+impl, and `mock.rs` is the in-memory P-256 backend the `zka_a4`
+tests use to exercise enrollment + challenge round-trips without
+touching the TPM. That trait abstraction is justified because the
+ZKA crypto path is the agent's load-bearing security primitive
+and the test value is high.
+
+In contrast, the firstrun + purge-helper crates DELIBERATELY do
+NOT wrap `RegOpenKeyExW` / `RegSetValueExW` / `CreateProcessW` in
+a trait. The helpers' FFI surface is small (a few registry writes,
+one process spawn each), the wiring is straightforward, and an
+`unsafe`-trait abstraction over `windows-rs` would be more code
+than the tests it would enable. Those paths are exercised by the
+installed smoke (PR-9 verification matrix when it lands) instead.
+Pick the pattern that matches the test value at the boundary
+you're crossing.
+
+**Coverage targets (informational, no CI gate yet):**
+
+| Crate / package | Floor today | Target after PR-1 lands |
+|---|---|---|
+| `agent/src-tauri/` | ~current % (105+ tests) | hold steady; ratchet up only when adding tests for an unrelated bug |
+| `agent/installer/firstrun/` | ~25 % line (14 tests, PR-3) | ≥ 50 % once FFI-mockable error paths get a tiny abstraction layer |
+| `agent/installer/purge-helper/` | ~30 % line (13 tests, PR-4) | ≥ 50 % same |
+| `sdk-wrapper/` | small (1 vitest file) | grow with new features |
+| `demo-app/` | small (1 node:test file) | grow with new contract tests |
+
+A failing test on `main` is a P0. A regression in coverage is not
+a P0, but if you find yourself in a PR where coverage drops more
+than 2 % on any single crate, surface it explicitly in the PR
+description.
+
+**`/code-review` discipline (review before merge):**
+
+Every PR that lands on `main` goes through `/code-review` before
+merge. The pipeline scores each finding 0–100; anything ≥ 80 gets
+a public comment on the PR; **all real findings (including 50–75)
+get fixed in the same branch before merge**. The "fix all real
+findings" pattern is what caught:
+
+- The Task Scheduler `PT30S` schema rejection (PR-7c's review
+  accepted it; PR-2 of the TDD retrofit caught it via a regression
+  test on the actual XML schema constraint).
+- The trailing-backslash + closing-quote `CommandLineToArgvW` bug
+  in the install-task PowerShell invocation (PR-7c review fix).
+- The `UninstallScheduledTask` MajorUpgrade race that would have
+  deleted the new task on every in-place upgrade (PR-7c review
+  fix).
+- The CI gap where `agent/installer/firstrun` + `agent/installer/
+  purge-helper` tests don't run in CI (PR-4 of the TDD retrofit,
+  Cluster C of #33's review — surfaced by Agent #5 in the
+  parallel review pipeline).
+
+Going forward (the prior retrofit + Phase A.6 PRs all pre-date
+this guidance): if a PR's first `/code-review` pass surfaces
+≥ 3 score-50-or-higher findings, treat that as signal that the
+PR was too big to land in one slice; split it. Three of the
+Phase A.6 PRs (the PR-7c-and-PR-7d Scheduled-Task + firewall +
+force-purge stack, and PR-3 + PR-4 of the retrofit thread) would
+likely have been smaller if this rule had been in place
+prospectively.
+
+---
+
 ## Where to look first
 
 | Symptom | Look at |
@@ -368,7 +477,13 @@ binary is older than the CSS, that's the whole story — rebuild.
 - **Header convention for IDP requests:** always `X-Config-Id` (case
   matters per Kong's key-auth plugin config).
 - **Test discipline:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-  and `cargo test` must all be clean before any commit.
+  and `cargo test` must all be clean before any commit. New code is
+  test-first (red-green-refactor); retrofitted tests for existing
+  code use the same dance via a temporary breaking change to confirm
+  the test would actually catch a regression. See the
+  [Testing & TDD discipline](#testing--tdd-discipline) section above
+  for crate-level coverage targets, the extract-pure-helpers
+  pattern, and the `/code-review` pre-merge expectation.
 - **Logging discipline (spec §4.10):** never log private key bytes,
   decrypted material, signature bytes, or full challenges. Email,
   correlation_id, status codes, and error variant names are safe.
