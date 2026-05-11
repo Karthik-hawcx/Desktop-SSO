@@ -16,10 +16,20 @@
       and by session_monitor's supervisor on respawn). Action: re-run
       the binary after 30s delay, giving any crashing process time to
       fully wind down before respawn.
-    - Settings: RestartOnFailure with 3 retries / 30 second delay (per
-      spec §8.1: "30s delay, 3 retries within 1 hour"). Covers the
-      panic-without-canary case where the agent panics before the panic
-      hook can emit Event ID 1000.
+    - Settings: RestartOnFailure with 3 retries / 1 minute interval
+      between retries. The spec §8.1 says "30s delay, 3 retries within
+      1 hour" but Task Scheduler's XML schema rejects RestartOnFailure
+      Interval values shorter than PT1M ("incorrectly formatted or out
+      of range" — the 30-second EventTrigger Delay below is allowed
+      because that's a different schema element). PT1M with Count=3
+      gives retries at T+1m / T+2m / T+3m — comfortably within the
+      spec's 1-hour budget. The regression test at
+      `agent/src-tauri/tests/wix_task_xml.rs` enforces both bounds
+      (>= PT1M, <= PT20M) at `cargo test` time so future "fixes" that
+      conflate the EventTrigger Delay with the RestartOnFailure
+      Interval get caught before `msiexec /i` rolls back the install.
+      Covers the panic-without-canary case where the agent panics
+      before the panic hook can emit Event ID 1000.
     - Principal: INTERACTIVE — task runs in the user's interactive
       session (NOT session 0) so the tray icon and Hello prompts work.
 
@@ -84,7 +94,7 @@
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>7</Priority>
     <RestartOnFailure>
-      <Interval>PT30S</Interval>
+      <Interval>PT1M</Interval>
       <Count>3</Count>
     </RestartOnFailure>
   </Settings>
