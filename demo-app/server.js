@@ -7,12 +7,27 @@
 import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { Agent, setGlobalDispatcher } from 'undici';
 import { HawcxOAuth } from '@hawcx/oauth-client';
 import {
   buildTokenRequestBody,
   decodeIdTokenClaims,
   extractIdToken,
 } from './lib/token-exchange.js';
+
+// Bump undici's defaults so corp/AV TLS-interception proxies (AVG,
+// Symantec, ZScaler, etc.) that re-handshake outbound HTTPS don't trip
+// the 10s connect timeout. 60s connect, 60s headers, 60s body. Only
+// affects server-side fetches — browser-side @hawcx/core flows go
+// through the browser's own network stack which trusts the proxy's
+// root cert because Windows does.
+setGlobalDispatcher(
+  new Agent({
+    connect: { timeout: 60_000 },
+    headersTimeout: 60_000,
+    bodyTimeout: 60_000,
+  }),
+);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.DEMO_PORT ?? 3000);
@@ -1691,6 +1706,12 @@ app.post('/api/exchange', async (req, res) => {
 async function exchangeCodeTolerant(authCode, codeVerifier) {
   const tokenUrl = oauthBaseUrl.replace(/\/+$/, '') + '/oauth2/token';
 
+  // 60s timeout — Node's undici default of 10s connect + 5min idle bites
+  // when a corp/AV TLS-interception proxy (AVG, Symantec, ZScaler, etc.)
+  // re-handshakes outbound HTTPS, which can push first-connection latency
+  // past 10s. Browser-side @hawcx/core uses the browser's network stack
+  // (which trusts the proxy's root) so this only affects server-side
+  // /oauth2/token exchange.
   const resp = await fetch(tokenUrl, {
     method: 'POST',
     headers: {
@@ -1698,6 +1719,7 @@ async function exchangeCodeTolerant(authCode, codeVerifier) {
       'X-Config-Id': configId,
     },
     body: buildTokenRequestBody(authCode, codeVerifier),
+    signal: AbortSignal.timeout(60_000),
   });
 
   if (!resp.ok) {

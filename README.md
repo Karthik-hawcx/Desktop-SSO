@@ -148,7 +148,9 @@ scripts/
 
 CHANGELOG.md                    Backfilled history of every push
 CLAUDE.md                       Engineering notes — read before changing crypto
-hawcx-desktop-agent-poc-spec.md Original POC spec (source of truth for §refs)
+hawcx-desktop-agent-spec.md     Canonical spec — current state of the agent
+hawcx-desktop-agent-poc-spec-historical.md
+                                Frozen original POC spec (source of truth for §refs)
 ```
 
 ---
@@ -387,6 +389,41 @@ Tray gains an "Open dashboard… (requires Hello)" entry. Click → Hello prompt
 
 Pre-reqs: Windows 11 with Hello configured, TPM 2.0, Rust 1.95+, Node.js 20+, VS 2022 Build Tools (C++ workload + Win11 SDK).
 
+### One-shot (recommended)
+
+`scripts/run-demo.ps1` builds the debug agent if needed, starts it in the
+background, waits for the loopback HTTPS server to bind, installs
+`demo-app` deps, starts the demo's Express server, and prints the URL.
+It also wires the AVG / corp-proxy TLS-interception workaround for the
+Node-side `oauth.exchangeCode` fetch.
+
+```powershell
+# Single command — builds (first run), runs agent, runs demo, prints URL.
+pwsh scripts/run-demo.ps1 -ConfigId <your-hawcx-config-id>
+
+# Override the IDP (defaults to https://hx-dev-eks-api.hawcx.com/v1)
+pwsh scripts/run-demo.ps1 -ConfigId <id> -BaseUrl https://<your-tenant>.hawcx.com/v1
+
+# Force a fresh cargo build (after pulling main / switching branches)
+pwsh scripts/run-demo.ps1 -ConfigId <id> -Build
+
+# Stop the agent + demo this script started
+pwsh scripts/run-demo.ps1 -Stop
+```
+
+Env-var equivalents — `$env:HAWCX_CONFIG_ID`, `$env:HAWCX_BASE_URL`,
+`$env:DEMO_PORT` (defaults to 3000). PIDs are persisted to
+`$env:LOCALAPPDATA\Hawcx\demo-pids.json` so `-Stop` works across shells.
+
+The script uses the debug binary on purpose: unsigned release builds
+trip the agent's integrity self-check and disable Hello-gated paths
+(`restricted: true`). Debug builds (`cfg(debug_assertions)`) flip the
+policy off so dev runs work end-to-end without an EV cert.
+
+Open <http://localhost:3000>. See [docs/DEMO.md](docs/DEMO.md) for the cert-trust step (admin) so the Hello pre-gate fires.
+
+### Manual (if you need to drive each piece yourself)
+
 ```powershell
 # 1. Configure (from the Hawcx Admin Console → Project Settings)
 $env:HAWCX_CONFIG_ID = "..."
@@ -407,8 +444,6 @@ npm install ; npm run build
 cd ..\demo-app
 npm install ; npm start
 ```
-
-Open <http://localhost:3000>. See [docs/DEMO.md](docs/DEMO.md) for the cert-trust step (admin) so the Hello pre-gate fires.
 
 ---
 
@@ -651,13 +686,15 @@ See [CHANGELOG.md](CHANGELOG.md) for the per-commit history.
 
 ## Further reading
 
-- [hawcx-desktop-agent-poc-spec.md](hawcx-desktop-agent-poc-spec.md) — original POC spec
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — trait boundaries + spec § → code map
-- [docs/DEMO.md](docs/DEMO.md) — runbook (cert trust, env vars, expected output)
-- [docs/Hawcx_v1_Windows_Agent_Profile.md](docs/Hawcx_v1_Windows_Agent_Profile.md) — Phase A.4 NCrypt + KDF + 2-of-2 XOR profile
-- [docs/SECURITY-ARCHITECTURE.md](docs/SECURITY-ARCHITECTURE.md) — threat model
+- **[hawcx-desktop-agent-spec.md](hawcx-desktop-agent-spec.md) — canonical spec (start here).** Single load-bearing reference: goal, sub-decisions across all phases, architecture, storage, security model, deployment, phase status, open questions.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — module map + trait boundaries + spec § → code map (engineering onboarding)
+- [docs/SECURITY-ARCHITECTURE.md](docs/SECURITY-ARCHITECTURE.md) — threat model + control narrative (security reviewer onboarding)
+- [docs/DEMO.md](docs/DEMO.md) — runbook (cert trust, env vars, expected output, MSI install path)
 - [docs/POSITIONING-CLAIMS.md](docs/POSITIONING-CLAIMS.md) — what we can and cannot claim externally
-- [docs/superpowers/specs/](docs/superpowers/specs/) — Phase A.3, A.4 design specs
-- [docs/superpowers/plans/](docs/superpowers/plans/) — Phase A.3, A.3.1, A.4 implementation plans
+- [docs/TECHNICAL-DESIGN.md](docs/TECHNICAL-DESIGN.md) — customer-shareable technical reference (companion to the PDF)
+- [docs/Hawcx_v1_Windows_Agent_Profile.md](docs/Hawcx_v1_Windows_Agent_Profile.md) — Phase A.4 NCrypt + KDF + 2-of-2 XOR wire profile
+- [hawcx-desktop-agent-poc-spec-historical.md](hawcx-desktop-agent-poc-spec-historical.md) — frozen original POC spec (section numbers stable for code-comment §refs)
+- [docs/superpowers/specs/](docs/superpowers/specs/) — per-phase design specs (A.3, A.4, A.6, PQC ML-DSA, security-review action)
+- [docs/superpowers/plans/](docs/superpowers/plans/) — per-phase implementation plans
 - [CLAUDE.md](CLAUDE.md) — engineering notes; **read before changing crypto, TPM, or DPAPI code**
 - [CHANGELOG.md](CHANGELOG.md) — every push, in reverse chronological order
