@@ -63,7 +63,7 @@ pub async fn setup_handler(
     // clear failure instead of a half-formed mock-backed record.
     if !crate::ncrypt::is_available() {
         tracing::warn!(
-            email = %req.email,
+            email_hash = %crate::redact_email(&req.email),
             config_id = %req.config_id,
             "TPM unavailable — returning TpmRequired"
         );
@@ -71,7 +71,7 @@ pub async fn setup_handler(
     }
 
     tracing::info!(
-        email = %req.email,
+        email_hash = %crate::redact_email(&req.email),
         config_id = %req.config_id,
         "Running setup_device (A.4 NCrypt P-256)"
     );
@@ -202,7 +202,7 @@ pub async fn challenge_handler(
     tracing::info!(
         path,
         config_id = %req.config_id,
-        email = %req.email,
+        email_hash = %crate::redact_email(&req.email),
         "challenge_handler dispatch"
     );
 
@@ -262,13 +262,13 @@ pub async fn challenge_handler(
                     {
                         tracing::warn!(
                             error = %de,
-                            email = %req.email,
+                            email_hash = %crate::redact_email(&req.email),
                             config_id = %req.config_id,
                             "auto-cleanup of orphaned UAK_LOST record failed"
                         );
                     } else {
                         tracing::info!(
-                            email = %req.email,
+                            email_hash = %crate::redact_email(&req.email),
                             config_id = %req.config_id,
                             "auto-cleaned orphaned DeviceRecord after UAK_LOST"
                         );
@@ -316,7 +316,7 @@ pub async fn challenge_handler(
     {
         tracing::warn!(
             error = %e,
-            email = %req.email,
+            email_hash = %crate::redact_email(&req.email),
             config_id = %req.config_id,
             "touch_last_used failed; tray picker timestamps may lag"
         );

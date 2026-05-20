@@ -182,7 +182,11 @@ pub async fn dashboard_forget_account(
         tracing::warn!(error = %e, "Failed to emit device-enrolled after dashboard forget");
     }
 
-    tracing::info!(email = %email, config_id = %config_id, "Account forgotten via dashboard");
+    tracing::info!(
+        email_hash = %crate::redact_email(&email),
+        config_id = %config_id,
+        "Account forgotten via dashboard"
+    );
     Ok(())
 }
 

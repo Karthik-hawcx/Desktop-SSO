@@ -100,7 +100,7 @@ version = "0.1"
 
 [dependencies.tracing-subscriber]
 version = "0.3"
-features = ["env-filter", "fmt"]
+features = ["env-filter", "fmt", "json"]
 
 # File-appender for the tray's "Open log" entry. Single non-rotating
 # file under %LOCALAPPDATA%\Hawcx\agent\logs\agent.log; rotation is a

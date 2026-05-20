@@ -385,6 +385,14 @@ fn init_tracing() {
     // "Open log file" entry has something to show). If the directory
     // can't be created or the file can't be opened, log only to stdout
     // — never block startup on a cosmetic logging path.
+    //
+    // **Format split**: the file layer emits structured JSON (one event
+    // per line) for SIEM ingest (Splunk / Sentinel / QRadar Forwarder)
+    // and machine-readable incident triage. The stdout layer keeps the
+    // `.compact()` text format so a developer running `cargo tauri dev`
+    // still gets human-readable output to scan. IVV finding #7
+    // remediation — pairs with the `email_hash =` substitution at every
+    // handler call site that previously logged `email = %req.email`.
     let file_layer = agent_log_path().and_then(|path| {
         let parent = path.parent()?;
         std::fs::create_dir_all(parent).ok()?;
@@ -401,7 +409,7 @@ fn init_tracing() {
                 .with_writer(writer)
                 .with_ansi(false)
                 .with_target(true)
-                .compact(),
+                .json(),
         )
     });
 
@@ -914,7 +922,11 @@ fn forget_account_by_hash(app: &AppHandle, state: &state::AppState, target_hash:
 
     match state.key_store.delete_device_record(&cfg, &email) {
         Ok(()) => {
-            info!(email = %email, config_id = %cfg, "Device record deleted via tray Forget");
+            info!(
+                email_hash = %redact_email(&email),
+                config_id = %cfg,
+                "Device record deleted via tray Forget"
+            );
             if !tpm_name.is_empty() {
                 if let Err(e) = state.key_store.delete_tpm_key(&tpm_name) {
                     tracing::warn!(

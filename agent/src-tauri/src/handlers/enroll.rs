@@ -48,7 +48,7 @@ pub async fn handler(
         ));
     }
 
-    tracing::info!(email = %req.email, "Starting enrollment");
+    tracing::info!(email_hash = %crate::redact_email(&req.email), "Starting enrollment");
 
     let reason = format!("Enroll this device with Hawcx for {}", req.email);
     biometric::verify_user_presence(&reason)
@@ -74,7 +74,7 @@ pub async fn handler(
         .await
         .map_err(|e| AgentError::IdpRejected(e.to_string()))?;
 
-    tracing::info!(email = %req.email, device_id = %resp.device_id, "Enrollment complete");
+    tracing::info!(email_hash = %crate::redact_email(&req.email), device_id = %resp.device_id, "Enrollment complete");
     Ok(Json(EnrollResponse {
         status: "enrolled",
         device_id: resp.device_id,

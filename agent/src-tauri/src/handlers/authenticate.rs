@@ -52,13 +52,13 @@ pub async fn handler(
     }
 
     tracing::info!(
-        email = %req.email,
+        email_hash = %crate::redact_email(&req.email),
         correlation_id = %req.correlation_id,
         "Starting authenticate"
     );
 
     if !state.key_store.exists(&req.email) {
-        tracing::info!(email = %req.email, "Device not registered for this email");
+        tracing::info!(email_hash = %crate::redact_email(&req.email), "Device not registered for this email");
         return Err(AgentError::DeviceNotRegistered);
     }
 
@@ -95,7 +95,7 @@ pub async fn handler(
         .map_err(|e| AgentError::IdpRejected(e.to_string()))?;
 
     tracing::info!(
-        email = %req.email,
+        email_hash = %crate::redact_email(&req.email),
         correlation_id = %req.correlation_id,
         "Authenticate complete"
     );

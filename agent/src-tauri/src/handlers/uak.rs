@@ -134,7 +134,7 @@ pub async fn create_handler(
     }
 
     tracing::info!(
-        email = %req.email,
+        email_hash = %crate::redact_email(&req.email),
         config_id = %req.config_id,
         "Creating UAK record"
     );
