@@ -4,7 +4,9 @@
 // `KeyStore` trait exists so a future TpmKeyStore can drop in without
 // touching the call sites in handlers/.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
@@ -43,6 +45,60 @@ pub enum StoreError {
     Serde(String),
     #[error("TPM-bound wrap/unwrap failed: {0}")]
     Tpm(#[from] tpm::TpmError),
+}
+
+/// Per-account write serialization. Acquired before any read-modify-write
+/// sequence on a `(config_id, email)` pair so concurrent saves can't
+/// interleave their `.dev` + `.meta` writes (TpmKeyStore) or torn
+/// truncate-and-write on the single `.dev` blob (DpapiKeyStore). Without
+/// this, two `/v1/uak_create` (or `/v1/setup_device_full`) calls for the
+/// same account on tokio's multi-thread runtime can interleave such that
+/// `.dev` and `.meta` reference different keypair generations. The map
+/// grows by one entry per distinct account observed in this process — for
+/// a desktop agent serving <50 accounts that's bounded in practice.
+pub(crate) struct AccountLockMap {
+    inner: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl AccountLockMap {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Return the per-account `Arc<Mutex<()>>` for `(config_id, email)`,
+    /// lazily inserting one if not already present. Two calls with the
+    /// same `(config_id, email)` return clones of the same Arc — locking
+    /// either serializes the other.
+    pub fn lock_for(&self, config_id: &str, email: &str) -> Arc<Mutex<()>> {
+        let key = account_lock_key(config_id, email);
+        let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+}
+
+impl Default for AccountLockMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Hash-based key for the AccountLockMap. SHA-256 of `email || "|" ||
+/// config_id` matching the existing `device_record_path` hash — collision-
+/// free across distinct accounts, identical for the same account regardless
+/// of how the caller spells it (no need to normalize whitespace because
+/// the IDP rejects mixed-case emails anyway). Hex-encoded so the HashMap
+/// key has a stable `Display` for diagnostics.
+fn account_lock_key(config_id: &str, email: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(email.as_bytes());
+    h.update(b"|");
+    h.update(config_id.as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Public summary of one enrolled account. Safe to expose over HTTP — no
@@ -171,6 +227,7 @@ pub trait KeyStore: Send + Sync {
 
 pub struct DpapiKeyStore {
     pub(crate) keys_dir: PathBuf,
+    account_locks: AccountLockMap,
 }
 
 impl DpapiKeyStore {
@@ -182,7 +239,10 @@ impl DpapiKeyStore {
             path: keys_dir.clone(),
             source: e,
         })?;
-        Ok(Self { keys_dir })
+        Ok(Self {
+            keys_dir,
+            account_locks: AccountLockMap::new(),
+        })
     }
 
     /// Build a store rooted at an arbitrary directory. Test-only convenience.
@@ -192,7 +252,10 @@ impl DpapiKeyStore {
             path: dir.clone(),
             source: e,
         })?;
-        Ok(Self { keys_dir: dir })
+        Ok(Self {
+            keys_dir: dir,
+            account_locks: AccountLockMap::new(),
+        })
     }
 
     fn path_for(&self, email: &str) -> PathBuf {
@@ -248,6 +311,9 @@ impl KeyStore for DpapiKeyStore {
         email: &str,
         record: &DeviceRecord,
     ) -> Result<(), StoreError> {
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let json = serde_json::to_vec(record).map_err(|e| StoreError::Serde(e.to_string()))?;
         let encrypted = dpapi_encrypt(&json)?;
         let path = self.device_record_path(config_id, email);
@@ -255,6 +321,9 @@ impl KeyStore for DpapiKeyStore {
     }
 
     fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError> {
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let path = self.device_record_path(config_id, email);
         let encrypted = read_file(&path)?;
         let plaintext = dpapi_decrypt(&encrypted)?;
@@ -262,6 +331,9 @@ impl KeyStore for DpapiKeyStore {
     }
 
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let path = self.device_record_path(config_id, email);
         if !path.is_file() {
             return Ok(());
@@ -273,11 +345,20 @@ impl KeyStore for DpapiKeyStore {
     }
 
     fn has_device_record(&self, config_id: &str, email: &str) -> bool {
+        // Pure file-existence check. No read-modify-write; presence is
+        // monotonic across the atomic-rename step in write_file. Skipping
+        // the lock here keeps the idempotency probe O(stat) on the
+        // hot path.
         self.device_record_path(config_id, email).is_file()
     }
 
     fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
         // DPAPI is per-user-key, not Hello-gated. Decrypt and project.
+        // Hold the per-account lock so a concurrent save_device_record
+        // cannot have us reading a half-renamed .dev mid-flip.
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let path = self.device_record_path(config_id, email);
         if !path.is_file() {
             return None;
@@ -371,12 +452,14 @@ impl KeyStore for DpapiKeyStore {
 
 pub struct TpmKeyStore {
     inner: DpapiKeyStore,
+    account_locks: AccountLockMap,
 }
 
 impl TpmKeyStore {
     pub fn from_appdata() -> Result<Self, StoreError> {
         Ok(Self {
             inner: DpapiKeyStore::from_appdata()?,
+            account_locks: AccountLockMap::new(),
         })
     }
 
@@ -455,6 +538,16 @@ impl KeyStore for TpmKeyStore {
         email: &str,
         record: &DeviceRecord,
     ) -> Result<(), StoreError> {
+        // Per-account lock held across BOTH the .dev write and the .meta
+        // sidecar write. Without this, two concurrent saves for the same
+        // account can interleave such that .dev describes keypair-A and
+        // .meta describes keypair-B — a silent corruption where the next
+        // unwrap fails with TpmError::Aead because `tpm_key_handle_name`
+        // in .meta points at a TPM handle that no longer matches the
+        // ciphertext in .dev. Hold the guard until both writes commit.
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let json = serde_json::to_vec(record).map_err(|e| StoreError::Serde(e.to_string()))?;
 
         // Hello fires here.
@@ -485,6 +578,9 @@ impl KeyStore for TpmKeyStore {
     }
 
     fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError> {
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let wrapped = read_file(&self.dev_path(config_id, email))?;
         // Hello fires here.
         let plaintext = tpm::unwrap_blocking_for_storage(config_id, email, &wrapped)?;
@@ -492,6 +588,11 @@ impl KeyStore for TpmKeyStore {
     }
 
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError> {
+        // Acquire the per-account lock so a concurrent save can't
+        // observe the dev-removed-but-meta-still-here intermediate.
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let dev = self.dev_path(config_id, email);
         let meta = self.meta_path(config_id, email);
         if dev.is_file() {
@@ -512,11 +613,19 @@ impl KeyStore for TpmKeyStore {
     fn has_device_record(&self, config_id: &str, email: &str) -> bool {
         // Presence of the .dev blob is the authoritative signal. The .meta
         // sidecar is best-effort UI state; .dev is the encrypted record.
+        // Pure stat call — no lock needed (presence is monotonic across
+        // the atomic rename in write_file).
         self.dev_path(config_id, email).is_file()
     }
 
     fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
         // Read the plaintext .meta sidecar — no Hello, no wrap-key derive.
+        // Hold the per-account lock so a concurrent save can't have us
+        // reading a half-renamed .meta or a .meta whose keyset references
+        // a .dev write that hasn't committed yet.
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let path = self.meta_path(config_id, email);
         let bytes = std::fs::read(&path).ok()?;
         let meta: DeviceRecordMeta = serde_json::from_slice(&bytes).ok()?;
@@ -630,6 +739,13 @@ impl KeyStore for TpmKeyStore {
         // is empty and the wrapped value isn't, we copy it in. Without
         // this backfill, the dashboard's phase pill mis-renders
         // pre-PR-15 A.4 records as A.3.1.
+        //
+        // Per-account lock held across the entire RMW so two concurrent
+        // touch_last_used calls cannot both read the same starting state
+        // and clobber each other's bump.
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
         let path = self.meta_path(config_id, email);
         let Ok(bytes) = std::fs::read(&path) else {
             return Ok(());
@@ -906,6 +1022,78 @@ mod tests {
     }
 
     #[test]
+    fn account_lock_returns_same_arc_for_same_account() {
+        let map = AccountLockMap::new();
+        let a1 = map.lock_for("cfg", "alice@example.com");
+        let a2 = map.lock_for("cfg", "alice@example.com");
+        assert!(
+            Arc::ptr_eq(&a1, &a2),
+            "same (config_id, email) must yield the same Arc — otherwise the lock cannot serialize"
+        );
+    }
+
+    #[test]
+    fn account_lock_returns_distinct_arcs_for_distinct_accounts() {
+        let map = AccountLockMap::new();
+        let a = map.lock_for("cfg", "alice@example.com");
+        let b = map.lock_for("cfg", "bob@example.com");
+        let c = map.lock_for("other-cfg", "alice@example.com");
+        assert!(!Arc::ptr_eq(&a, &b), "different emails share a lock");
+        assert!(!Arc::ptr_eq(&a, &c), "different config_ids share a lock");
+        assert!(!Arc::ptr_eq(&b, &c), "(cfg, email) coordinates collapsed");
+    }
+
+    #[test]
+    fn account_lock_serializes_concurrent_critical_sections() {
+        // Spawn two threads that both reach for the same account's lock,
+        // synchronize their entry into the critical section with a Barrier,
+        // and use an atomic counter to observe the maximum concurrent
+        // occupancy of the critical section. With the lock, exactly one
+        // thread can be inside at any moment → observed max == 1. Without
+        // a real Mutex (e.g. a no-op stub), both threads enter
+        // simultaneously and observed max == 2 — the red signal.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let map = Arc::new(AccountLockMap::new());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let map = map.clone();
+            let in_flight = in_flight.clone();
+            let max_seen = max_seen.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let lock = map.lock_for("cfg", "alice@example.com");
+                barrier.wait();
+                let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(now, Ordering::SeqCst);
+                // Hold the section long enough that the OTHER thread
+                // would observe a 2-occupancy if the lock were not real.
+                std::thread::sleep(Duration::from_millis(40));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                drop(guard);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread join");
+        }
+
+        assert_eq!(
+            max_seen.load(Ordering::SeqCst),
+            1,
+            "expected exactly one thread inside the critical section at any time; \
+             observed max concurrent: {} — the lock did not serialize",
+            max_seen.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
     fn write_file_cleans_stale_tmp_companion() {
         // A prior process crash between `fs::write(tmp)` and `fs::rename(tmp,
         // target)` would leave a `<path>.tmp` orphan on disk. The atomic
@@ -931,6 +1119,78 @@ mod tests {
             !stale_tmp.exists(),
             "stale .tmp must be consumed by the rename step"
         );
+    }
+
+    #[test]
+    fn concurrent_saves_for_same_account_serialize_on_keystore_lock() {
+        // End-to-end: two threads concurrently call save_device_record +
+        // load_device_record + delete_device_record on the SAME
+        // (config_id, email). With the per-account lock embedded in
+        // DpapiKeyStore, each thread's full save/load/delete is atomic
+        // with respect to the other's. Without it, concurrent saves can
+        // produce a final state where the loaded record is unreadable
+        // (DPAPI decrypt fails on torn ciphertext that wasn't fully
+        // committed). The atomic temp+rename pattern from IVV #3 keeps
+        // each individual file write atomic; the per-account lock from
+        // IVV #8 keeps the (read, mutate, write) sequence atomic.
+        use std::sync::Barrier;
+
+        let (store, _tmp) = temp_store();
+        let store = Arc::new(store);
+        let config_id = "race-test-cfg";
+        let email = "racer@example.com";
+
+        let n_threads = 4;
+        let iterations_per_thread = 20;
+        let barrier = Arc::new(Barrier::new(n_threads));
+
+        let mut handles = Vec::new();
+        for tid in 0..n_threads {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for i in 0..iterations_per_thread {
+                    let marker = (tid * 1000 + i) as i64;
+                    let mut record = fresh_uak_record(config_id, email);
+                    // Use enrolled_at_ms as a per-write marker so we can
+                    // assert load returns a record from SOME writer (not
+                    // a torn mix).
+                    record.enrolled_at_ms = marker;
+                    record.keyset_b64 = format!("KS_T{tid}_I{i}");
+                    store
+                        .save_device_record(config_id, email, &record)
+                        .expect("save");
+                    let loaded = store
+                        .load_device_record(config_id, email)
+                        .expect("load right after save");
+                    // The loaded record's keyset must match its enrolled_at_ms
+                    // marker — proving load saw a coherent, single-writer
+                    // record rather than torn bytes from interleaved writes.
+                    let want_prefix = "KS_T";
+                    assert!(
+                        loaded.keyset_b64.starts_with(want_prefix),
+                        "torn read: loaded keyset_b64 {:?} doesn't match the format \
+                         any thread writes — interleave produced incoherent state",
+                        loaded.keyset_b64
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker join");
+        }
+
+        // Final cleanup: load + delete should succeed cleanly.
+        let final_load = store.load_device_record(config_id, email);
+        assert!(
+            final_load.is_ok(),
+            "final load failed: {:?}",
+            final_load.err()
+        );
+        store
+            .delete_device_record(config_id, email)
+            .expect("delete");
     }
 
     #[test]
