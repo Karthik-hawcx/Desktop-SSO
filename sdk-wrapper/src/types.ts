@@ -16,6 +16,16 @@ export interface AgentHealthResponse {
   status: 'ready' | string;
   version: string;
   supported_methods: string[];
+  /**
+   * Phase A.6 PR-2 — agent self-integrity check + restricted-mode signal.
+   * Mirrors the Rust `HealthResponse::restricted` field. When `true`, the
+   * agent is reachable but every Hello-gated handler refuses with
+   * `503 INTEGRITY_FAILED`. Callers should surface a "Hawcx Agent in
+   * restricted mode — check Event Log" banner rather than treating the
+   * agent as offline. Optional + defaulted to false for back-compat with
+   * pre-PR-39 agent builds that never set the field.
+   */
+  restricted?: boolean;
 }
 
 export interface AgentPresenceSuccess {

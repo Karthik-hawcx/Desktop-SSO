@@ -45,8 +45,27 @@ async function doProbe(): Promise<AgentHealthResponse | null> {
       mode: 'cors',
       credentials: 'omit',
     });
-    if (!resp.ok) return null;
-    return (await resp.json()) as AgentHealthResponse;
+    // Agent is reachable AND healthy.
+    if (resp.ok) {
+      return (await resp.json()) as AgentHealthResponse;
+    }
+    // Phase A.6 PR-2 — agent returns 503 SERVICE_UNAVAILABLE with the
+    // full JSON body when its self-integrity check failed or a kill-
+    // switch advisory matched (`restricted: true`). Surfacing this
+    // distinctly from "agent unreachable" lets callers show a
+    // "restricted" banner rather than a misleading "agent not detected"
+    // banner. Any other non-2xx is treated as unreachable.
+    if (resp.status === 503) {
+      try {
+        const body = (await resp.json()) as AgentHealthResponse;
+        if (body && body.restricted === true) {
+          return body;
+        }
+      } catch {
+        // body wasn't the expected shape; fall through to null.
+      }
+    }
+    return null;
   } catch {
     return null;
   } finally {

@@ -67,12 +67,15 @@ where
 }
 
 fn main() {
-    init_tracing();
-
-    // Top-level panic hook → Event ID 1000. Installed FIRST (before any
-    // fallible startup step) so a panic in `settings::init()`, the
-    // rustls install, or the config load surfaces in the Event Log and
-    // triggers the Scheduled Task EventTrigger.
+    // Top-level panic hook → Event ID 1000. Installed FIRST — literally
+    // first statement in main(), before init_tracing() and every other
+    // startup step — so a panic in `init_tracing()` itself, `settings::init()`,
+    // the rustls install, or the config load surfaces in the Event Log and
+    // triggers the Scheduled Task EventTrigger. init_tracing() is engineered
+    // to never panic in practice (all fs ops `ok()?`, env vars
+    // `unwrap_or_else`), but install order should match the invariant the
+    // comment claims rather than depend on init_tracing()'s current
+    // implementation.
     install_panic_hook(|body| {
         eventlog::emit(
             eventlog::EventId::AgentPanic,
@@ -80,6 +83,8 @@ fn main() {
             body,
         );
     });
+
+    init_tracing();
 
     // Load persisted settings from disk before any consumer (biometric,
     // /v1/health) reads them. Lazy::new would otherwise defer the parse

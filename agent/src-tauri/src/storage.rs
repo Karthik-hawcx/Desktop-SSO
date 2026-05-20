@@ -112,6 +112,18 @@ pub trait KeyStore: Send + Sync {
     /// is pre-A.3.1 (no replay tuple stored).
     fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)>;
 
+    /// Cheap probe — does an A.3.1 replay tuple exist on disk for this
+    /// `(config_id, email)` pair? Strict defense-in-depth check used by
+    /// `/v1/uak_lookup` so the Hello gate can fire *before* the .meta
+    /// sidecar is parsed off disk, instead of relying on `read_replay_tuple`
+    /// (which performs I/O of the tuple contents). TpmKeyStore overrides
+    /// this with a `Path::is_file()` on the `.meta` sidecar — no parse,
+    /// no decrypt. The default impl forwards to `read_replay_tuple` for
+    /// stores (like `DpapiKeyStore`) where no cheaper probe exists.
+    fn has_replay_tuple(&self, config_id: &str, email: &str) -> bool {
+        self.read_replay_tuple(config_id, email).is_some()
+    }
+
     /// List every enrolled account on disk for this Windows user. Used by the
     /// browser-side account picker (the "Sign in with Hawcx" multi-account
     /// flow). Returns empty Vec if no accounts are enrolled.
@@ -512,6 +524,15 @@ impl KeyStore for TpmKeyStore {
             return None;
         }
         Some((meta.keyset_b64, meta.hindex_b64, meta.sk2_b64))
+    }
+
+    fn has_replay_tuple(&self, config_id: &str, email: &str) -> bool {
+        // Cheap probe — Path::is_file only, no parse, no decrypt. Used by
+        // lookup_handler so the Hello gate fires before the .meta sidecar
+        // is touched. The default impl in the trait forwards to
+        // read_replay_tuple (which parses); this override avoids the parse
+        // I/O on the existence-probe path.
+        self.meta_path(config_id, email).is_file()
     }
 
     fn is_hello_gated(&self) -> bool {

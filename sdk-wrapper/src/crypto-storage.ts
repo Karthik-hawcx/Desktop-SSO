@@ -16,6 +16,38 @@ export interface JwkX25519 {
   x: string;
 }
 
+/**
+ * Wire error from the agent. Carries the HTTP status + the agent's
+ * machine-readable `error` code so callers can pattern-match on specific
+ * failure modes (e.g. `errorCode === 'CONFLICT'` → suggest delete-first,
+ * `errorCode === 'INTEGRITY_FAILED'` → suggest agent reinstall).
+ */
+export class AgentWireError extends Error {
+  constructor(
+    message: string,
+    public readonly status: number,
+    public readonly errorCode: string | null
+  ) {
+    super(message);
+    this.name = 'AgentWireError';
+  }
+}
+
+/**
+ * Thrown when `createAndPersistUak` collides with an existing record for
+ * the same `(config_id, email)`. The agent's `/v1/uak_create` returns
+ * `409 CONFLICT` on retry rather than silently overwriting (PR #39 / IVV
+ * #6 idempotency gate). Callers should treat this as "already enrolled —
+ * call deleteUak() first if you genuinely want to re-enroll" rather than
+ * a hard failure.
+ */
+export class AgentConflictError extends AgentWireError {
+  constructor(message: string) {
+    super(message, 409, 'CONFLICT');
+    this.name = 'AgentConflictError';
+  }
+}
+
 export class AgentCryptoStorage {
   public readonly isRemote = true;
   private readonly agentBaseUrl: string;
@@ -57,6 +89,13 @@ export class AgentCryptoStorage {
     return true;
   }
 
+  /**
+   * Create + persist a fresh UAK for `(config_id, email)`. Idempotent —
+   * throws `AgentConflictError` (HTTP 409, code `CONFLICT`) if a record
+   * already exists for this account rather than silently overwriting
+   * (PR #39 / IVV #6). Callers wanting to re-enroll should call
+   * `deleteUak(email)` first.
+   */
   async createAndPersistUak(
     email: string,
     domain: string
@@ -107,10 +146,20 @@ export class AgentCryptoStorage {
       body: JSON.stringify(body),
     });
     if (!resp.ok) {
-      const detail = await resp.json().catch(() => ({}));
-      throw new Error(
-        `Hawcx Agent ${path} failed: HTTP ${resp.status} ${detail.error ?? ''} ${detail.message ?? ''}`.trim()
-      );
+      const detail = (await resp.json().catch(() => ({}))) as {
+        error?: string;
+        message?: string;
+      };
+      const message =
+        `Hawcx Agent ${path} failed: HTTP ${resp.status} ${detail.error ?? ''} ${detail.message ?? ''}`.trim();
+      // Specific typed errors for codes callers commonly want to branch on.
+      // /v1/uak_create returns 409 CONFLICT on the idempotency gate (PR #39
+      // / IVV #6); callers that want to surface "already enrolled — call
+      // deleteUak() first" can `instanceof AgentConflictError`.
+      if (resp.status === 409 && detail.error === 'CONFLICT') {
+        throw new AgentConflictError(message);
+      }
+      throw new AgentWireError(message, resp.status, detail.error ?? null);
     }
     return resp.json();
   }

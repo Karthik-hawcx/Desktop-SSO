@@ -213,29 +213,35 @@ pub async fn lookup_handler(
         ));
     }
 
-    // Phase A.3.1 fast path: read the .meta sidecar. Hello-gated even
-    // though the .meta is plaintext on disk — the (keyset, hindex, sk2)
-    // tuple goes to the IDP at every login, and an unauthenticated
-    // sibling process should not be able to harvest replay material
-    // simply by knowing an email address. The gate enforces the
-    // agent's "Hello on every sign-in" claim at the lookup boundary.
+    // Phase A.3.1 fast path: probe-then-gate-then-read. The cheap
+    // `has_replay_tuple` (TpmKeyStore: Path::is_file on the .meta sidecar;
+    // no parse, no decrypt) tells us whether an A.3.1 record exists for
+    // this account. If it does, fire Hello BEFORE the actual `.meta`
+    // contents are read off disk, so an unauthenticated sibling process
+    // cannot harvest replay material simply by knowing an email address.
     // The presence cache (default per-account, 60s TTL) keeps the
-    // back-to-back picker click → fail → click flows friction-free.
-    if let Some((keyset, hindex, sk2)) = state
-        .key_store
-        .read_replay_tuple(&req.config_id, &req.email)
-    {
+    // back-to-back picker click → fail → click flows friction-free. Race
+    // window: if the record is deleted between probe and read,
+    // `read_replay_tuple` returns None and we fall through to the legacy
+    // path — same outcome the caller would see if the delete had landed
+    // a single microsecond earlier.
+    if state.key_store.has_replay_tuple(&req.config_id, &req.email) {
         let reason = format!("Sign in to Hawcx as {}", req.email);
         biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
             .await
             .map_err(map_hello)?;
-        return Ok(Json(LookupResponse::Found {
-            exists: true,
-            public_jwk: None,
-            keyset: Some(keyset),
-            hindex: Some(hindex),
-            sk2: Some(sk2),
-        }));
+        if let Some((keyset, hindex, sk2)) = state
+            .key_store
+            .read_replay_tuple(&req.config_id, &req.email)
+        {
+            return Ok(Json(LookupResponse::Found {
+                exists: true,
+                public_jwk: None,
+                keyset: Some(keyset),
+                hindex: Some(hindex),
+                sk2: Some(sk2),
+            }));
+        }
     }
 
     // Legacy / A.3 path: unwrap the DeviceRecord (fires Hello on
