@@ -4,10 +4,20 @@
 // and never returned to the SDK.
 //
 // Endpoints:
-//   POST /v1/uak_create  — generate + persist; return public JWK
-//   POST /v1/uak_lookup  — metadata only (does the record exist?)
+//   POST /v1/uak_create  — generate + persist; return public JWK. 409 CONFLICT
+//                          on a second create for an existing (config_id, email)
+//                          rather than silent overwrite (IVV #6 idempotency gate).
+//   POST /v1/uak_lookup  — Hello-gated on the A.3.1 fast path (IVV #1). The
+//                          per-account presence cache (default 60s) keeps
+//                          back-to-back picker → fail → picker flows
+//                          friction-free. Returns the (keyset, hindex, sk2)
+//                          replay tuple to authenticated callers.
 //   POST /v1/uak_derive  — Hello-gated; X25519 ECDH + HKDF; return sk0+sk2+ss_bits
 //   POST /v1/uak_delete  — remove record (no Hello — see spec §5.4)
+//
+// All four handlers refuse with 503 INTEGRITY_FAILED via
+// `crate::error::guard_restricted_mode` when the agent's self-integrity
+// check has failed or a kill-switch advisory has matched.
 
 use axum::extract::State;
 use axum::Json;
@@ -106,6 +116,23 @@ pub async fn create_handler(
         return Err(AgentError::BadRequest("config_id is required".into()));
     }
 
+    // Idempotency gate. /v1/uak_create races trivially when two browser
+    // tabs load the demo in parallel or when an SDK retries a late
+    // response. The IDP holds the public key from the *first* successful
+    // create; silently overwriting the private key here desyncs the agent
+    // from the IDP and silently bricks the account. Existence is probed
+    // without firing Hello — only the .dev file presence is checked.
+    // Callers that genuinely want to re-enroll must call /v1/uak_delete
+    // first.
+    if state
+        .key_store
+        .has_device_record(&req.config_id, &req.email)
+    {
+        return Err(AgentError::Conflict(
+            "uak already exists for this (config_id, email); delete first to re-enroll".into(),
+        ));
+    }
+
     tracing::info!(
         email = %req.email,
         config_id = %req.config_id,
@@ -170,20 +197,38 @@ pub async fn lookup_handler(
     State(state): State<AppState>,
     Json(req): Json<LookupRequest>,
 ) -> Result<Json<LookupResponse>, AgentError> {
+    // Restricted-mode guard. Lookup became Hello-gated when PR #39 closed
+    // IVV #1 (replay-tuple exfiltration without Hello); a Hello-gated path
+    // must also refuse before reaching either Hello or a TPM op when the
+    // agent's integrity is in question, matching create_handler /
+    // derive_handler / delete_handler. Without this, a presence-cache hit
+    // in restricted mode would release the (keyset, hindex, sk2) tuple
+    // with 200 OK while every other Hello-gated handler returns 503
+    // INTEGRITY_FAILED — a gap in the restricted-mode contract.
+    crate::error::guard_restricted_mode(&state)?;
+
     if req.email.trim().is_empty() || req.config_id.trim().is_empty() {
         return Err(AgentError::BadRequest(
             "email and config_id required".into(),
         ));
     }
 
-    // Phase A.3.1 fast path: read the .meta sidecar. No Hello, no
-    // wrap-key derivation. The keyset/hindex/sk2 fields are non-secret per
-    // protocol — they go to the IDP at every login. A.3.1 callers don't
-    // need the UAK pubkey, so we skip load_device_record entirely.
+    // Phase A.3.1 fast path: read the .meta sidecar. Hello-gated even
+    // though the .meta is plaintext on disk — the (keyset, hindex, sk2)
+    // tuple goes to the IDP at every login, and an unauthenticated
+    // sibling process should not be able to harvest replay material
+    // simply by knowing an email address. The gate enforces the
+    // agent's "Hello on every sign-in" claim at the lookup boundary.
+    // The presence cache (default per-account, 60s TTL) keeps the
+    // back-to-back picker click → fail → click flows friction-free.
     if let Some((keyset, hindex, sk2)) = state
         .key_store
         .read_replay_tuple(&req.config_id, &req.email)
     {
+        let reason = format!("Sign in to Hawcx as {}", req.email);
+        biometric::verify_user_presence_for(&req.config_id, &req.email, &reason)
+            .await
+            .map_err(map_hello)?;
         return Ok(Json(LookupResponse::Found {
             exists: true,
             public_jwk: None,
@@ -526,6 +571,141 @@ mod tests {
         }
     }
 
+    /// In restricted mode, every Hello-gated handler must refuse before
+    /// reaching either a Hello prompt or a TPM op (the contract `setup.rs`,
+    /// `handlers/uak.rs::{create,derive,delete}_handler`, and PR #21 PR-2
+    /// established). After PR #39 adds a Hello gate to `lookup_handler`'s
+    /// A.3.1 fast path, the handler is now Hello-gated and must enforce
+    /// the same invariant.
+    #[tokio::test]
+    async fn lookup_refuses_in_restricted_mode() {
+        let (state, _tmp) = test_state();
+        // Seed an A.3.1 record so the fast path is reachable absent the
+        // restricted guard.
+        let record = crate::zka::DeviceRecord {
+            schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
+            config_id: "tenant-R".into(),
+            email: "restricted@example.com".into(),
+            algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
+            uak_secret: [0u8; 32],
+            peer_public: Vec::new(),
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [9u8; 32],
+            keyset_b64: "RESTRICTED_KEYSET".into(),
+            hindex_b64: "RESTRICTED_HINDEX".into(),
+            sk2_b64: "RESTRICTED_SK2".into(),
+            enrolled_at_ms: 1000,
+            expires_at_ms: 0,
+        };
+        state
+            .key_store
+            .save_device_record("tenant-R", "restricted@example.com", &record)
+            .unwrap();
+        // Pre-seed presence too so a missing guard would otherwise satisfy
+        // both the Hello gate and the legacy fallback path — isolating the
+        // assertion to the restricted-mode refusal.
+        crate::biometric::note_presence_for("tenant-R", "restricted@example.com");
+
+        state.set_restricted(true);
+
+        let result = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-R".into(),
+                email: "restricted@example.com".into(),
+            }),
+        )
+        .await;
+
+        match result {
+            Err(AgentError::Restricted(_)) => {}
+            Ok(_) => panic!(
+                "expected Restricted refusal in restricted mode; lookup_handler released the \
+                 replay tuple — the integrity gate is bypassable on the Hello-gated path"
+            ),
+            Err(other) => panic!("expected AgentError::Restricted, got {other:?}"),
+        }
+    }
+
+    /// Verifies the Hello gate exists on the A.3.1 fast path. Without it,
+    /// /v1/uak_lookup returns the (keyset, hindex, sk2) replay tuple to any
+    /// local-user-equivalent process — a marquee security regression.
+    ///
+    /// Self-skips on machines that actually have Hello hardware available
+    /// (where firing the gate would prompt the developer). On CI Windows
+    /// runners without Hello, CheckAvailabilityAsync returns DeviceNotPresent
+    /// fast and the gate maps to AgentError::HelloUnavailable without ever
+    /// showing a dialog.
+    #[tokio::test]
+    async fn lookup_a3_1_without_cached_presence_fires_hello_gate() {
+        use windows::Security::Credentials::UI::{
+            UserConsentVerifier, UserConsentVerifierAvailability,
+        };
+        let availability = tokio::task::spawn_blocking(|| {
+            UserConsentVerifier::CheckAvailabilityAsync()
+                .expect("check availability")
+                .get()
+                .expect("await availability")
+        })
+        .await
+        .expect("join");
+        if availability == UserConsentVerifierAvailability::Available {
+            eprintln!(
+                "SKIP lookup_a3_1_without_cached_presence_fires_hello_gate: Hello hardware \
+                 present; running would prompt user. Test is exercised on CI runners and on \
+                 dev boxes without Hello configured."
+            );
+            return;
+        }
+
+        let (state, _tmp) = test_state();
+        let record = crate::zka::DeviceRecord {
+            schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
+            config_id: "tenant-G".into(),
+            email: "gate-test@example.com".into(),
+            algorithm_type: crate::zka::ALGORITHM_ED25519.into(),
+            salt0: [0u8; 32],
+            tpm_key_handle_name: String::new(),
+            uak_secret: [0u8; 32],
+            peer_public: Vec::new(),
+            combinedprs: Vec::new(),
+            iv0: [0u8; 12],
+            ed25519_secret: [9u8; 32],
+            keyset_b64: "GATE_TEST_KEYSET".into(),
+            hindex_b64: "GATE_TEST_HINDEX".into(),
+            sk2_b64: "GATE_TEST_SK2".into(),
+            enrolled_at_ms: 1000,
+            expires_at_ms: 0,
+        };
+        state
+            .key_store
+            .save_device_record("tenant-G", "gate-test@example.com", &record)
+            .unwrap();
+
+        crate::biometric::clear_presence_cache();
+
+        let result = lookup_handler(
+            State(state),
+            Json(LookupRequest {
+                config_id: "tenant-G".into(),
+                email: "gate-test@example.com".into(),
+            }),
+        )
+        .await;
+
+        match result {
+            Err(AgentError::HelloUnavailable(_)) | Err(AgentError::HelloDeclined) => {}
+            Ok(_) => panic!(
+                "expected Hello gate to fire and fail on a no-Hello runner; got Ok — \
+                 the replay tuple was released without a presence check (the bug)"
+            ),
+            Err(other) => panic!("unexpected error variant: {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn lookup_a3_1_record_uses_meta_fast_path_no_pubkey() {
         let (state, _tmp) = test_state();
@@ -551,6 +731,11 @@ mod tests {
             .key_store
             .save_device_record("tenant-A", "alice@example.com", &record)
             .unwrap();
+
+        // Seed the presence cache so the new Hello gate on the A.3.1 fast
+        // path is satisfied without firing UserConsentVerifier (CI runners
+        // have no Hello hardware; a real prompt would fail).
+        crate::biometric::note_presence_for("tenant-A", "alice@example.com");
 
         let resp = lookup_handler(
             State(state),
@@ -595,6 +780,41 @@ mod tests {
         match resp.0 {
             LookupResponse::NotFound { exists } => assert!(!exists),
             LookupResponse::Found { .. } => panic!("expected NotFound"),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_twice_returns_conflict() {
+        let (state, _tmp) = test_state();
+        // First create succeeds.
+        let _ = create_handler(
+            State(state.clone()),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .expect("first create succeeds");
+
+        // Second create for the same (config_id, email) must NOT overwrite
+        // the on-disk record. The IDP holds the public key from the first
+        // create; silently replacing the private key here desyncs the agent
+        // from the IDP and silently bricks the account.
+        let err = create_handler(
+            State(state),
+            Json(CreateRequest {
+                config_id: "tenant-A".into(),
+                email: "alice@example.com".into(),
+                domain: "example.com".into(),
+            }),
+        )
+        .await
+        .expect_err("second create must fail");
+        match err {
+            AgentError::Conflict(_) => {}
+            other => panic!("expected Conflict, got {other:?}"),
         }
     }
 

@@ -453,11 +453,11 @@ All endpoints live on `https://127.0.0.1:4443`. CORS is pinned. `X-Config-Id` is
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET`  | `/v1/health` | Liveness + capability advertisement: `version`, `bind` (loopback host:port reflecting the active `HAWCX_AGENT_PORT`), `tpm_available`, `supported_methods`, plus a `preconditions` block — `last_hello_age_seconds`, static `profile` constants per §12, and `tpm.{available, provider, export_policy, ready_to_sign}`. Drives the demo's three-preconditions panel and the dashboard's Status tab. |
+| `GET`  | `/v1/health` | Liveness + capability advertisement: `version`, `bind` (loopback host:port reflecting the active `HAWCX_AGENT_PORT`), `tpm_available`, `supported_methods`, plus a `preconditions` block — `last_hello_age_seconds`, static `profile` constants per §12, and `tpm.{available, provider, export_policy, ready_to_sign}`. Returns `200 OK` when the agent is healthy and `503 SERVICE_UNAVAILABLE` when `state.is_restricted()` (integrity check failed or kill-switch advisory matched). The full JSON body — including the `integrity` variant and `restricted` boolean — is returned in both cases so observability can read the specific reason. Drives the demo's three-preconditions panel and the dashboard's Status tab. |
 | `POST` | `/v1/presence_check` | Fire Hello; return `verified` / `cancelled`. Used by `presence.gate()`. |
 | `GET`  | `/v1/list_accounts` | Picker rows (one entry per enrolled `(config_id, email)`). |
-| `POST` | `/v1/uak_create` | Create UAK for `(config_id, email)`. |
-| `POST` | `/v1/uak_lookup` | Has UAK? (cheap read, no Hello). |
+| `POST` | `/v1/uak_create` | Create UAK for `(config_id, email)`. Idempotent: a second create for the same account returns `409 CONFLICT` rather than silently overwriting (which would desync the agent from the IDP that holds the public key from the first create). Callers that want to re-enroll must `/v1/uak_delete` first. |
+| `POST` | `/v1/uak_lookup` | Has UAK? Returns the IDP-replay tuple `(keyset, hindex, sk2)` on the A.3.1 fast path — gated on Windows Hello (the per-account presence cache satisfies repeated calls within the TTL window). The agent's "Hello on every sign-in" claim applies to this endpoint too; a fresh sign-in fires a Hello prompt even though `.meta` is plaintext on disk. |
 | `POST` | `/v1/uak_derive` | Sign over the TPM key (Hello-gated). |
 | `POST` | `/v1/uak_delete` | Forget from picker (local-only; see CLAUDE.md). |
 | `POST` | `/v1/setup_device_full` | Phase A.4 — full Rust enrollment with TPM-resident UAK. Returns 502 `TPM_REQUIRED` on TPM-less hosts. |

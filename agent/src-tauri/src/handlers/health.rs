@@ -141,6 +141,76 @@ pub fn build_response(state: &AppState) -> HealthResponse {
     }
 }
 
-pub async fn handler(State(state): State<AppState>) -> Json<HealthResponse> {
-    Json(build_response(&state))
+pub async fn handler(
+    State(state): State<AppState>,
+) -> (axum::http::StatusCode, Json<HealthResponse>) {
+    let response = build_response(&state);
+    // When the agent is in restricted mode every Hello-gated handler
+    // returns 503 INTEGRITY_FAILED. Previously /v1/health returned 200
+    // unconditionally, lulling SDK / probe / on-call into false-positive
+    // green while every downstream call returned 503. Mirror the
+    // restricted-mode bit into the HTTP status so a single probe surface
+    // tells the truth; the full JSON body is still returned so
+    // observability can read `integrity` for the specific reason.
+    let status = if response.restricted {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        axum::http::StatusCode::OK
+    };
+    (status, Json(response))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::idp_client::testing::MockIdpClient;
+    use crate::integrity::IntegrityStatus;
+    use crate::storage::DpapiKeyStore;
+    use axum::extract::State;
+    use axum::response::IntoResponse;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    fn test_state(restricted: bool) -> (AppState, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let key_store: Arc<dyn crate::storage::KeyStore> =
+            Arc::new(DpapiKeyStore::at_dir(tmp.path().to_path_buf()).expect("store"));
+        let mock = Arc::new(MockIdpClient::ok("auth-code", "device-1"));
+        let cfg = Arc::new(Config {
+            base_url: url::Url::parse("https://test.example/").unwrap(),
+            config_id: "test-config-id".into(),
+            agent_port: 4443,
+            dashboard_enabled: false,
+        });
+        let integrity = Arc::new(IntegrityStatus::Verified { thumbprint: None });
+        (
+            AppState {
+                config: cfg,
+                idp: mock,
+                key_store,
+                app_handle: Arc::new(std::sync::OnceLock::new()),
+                integrity,
+                restricted_mode: Arc::new(AtomicBool::new(restricted)),
+            },
+            tmp,
+        )
+    }
+
+    #[tokio::test]
+    async fn health_returns_200_when_not_restricted() {
+        let (state, _tmp) = test_state(false);
+        let response = handler(State(state)).await.into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn health_returns_503_when_restricted() {
+        let (state, _tmp) = test_state(true);
+        let response = handler(State(state)).await.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 }

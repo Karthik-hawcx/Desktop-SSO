@@ -45,8 +45,41 @@ use tauri_plugin_notification::NotificationExt;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
+/// Install a process-global panic hook that routes any unwinding panic
+/// through `emit`. Wired in `main()` to dispatch `EventId::AgentPanic`
+/// to the Windows Event Log so the Scheduled Task supervisor's
+/// `EventTrigger` for Event ID 1000 can fire and respawn the agent.
+/// Without this hook, a panic in Tauri's setup closure, the tray
+/// builder, or any synchronous startup path dies silently — the
+/// per-task supervisors in `heartbeat::spawn_heartbeat` /
+/// `session_monitor::spawn_monitor` only catch panics on async tasks
+/// they themselves spawned, not on the main thread.
+///
+/// `emit` is generic so the unit test can inject a capture callback
+/// and verify behavior without touching the real Event Log.
+fn install_panic_hook<F>(emit: F)
+where
+    F: Fn(String) + Send + Sync + 'static,
+{
+    std::panic::set_hook(Box::new(move |info| {
+        emit(format!("{info}"));
+    }));
+}
+
 fn main() {
     init_tracing();
+
+    // Top-level panic hook → Event ID 1000. Installed FIRST (before any
+    // fallible startup step) so a panic in `settings::init()`, the
+    // rustls install, or the config load surfaces in the Event Log and
+    // triggers the Scheduled Task EventTrigger.
+    install_panic_hook(|body| {
+        eventlog::emit(
+            eventlog::EventId::AgentPanic,
+            eventlog::EventSeverity::Critical,
+            body,
+        );
+    });
 
     // Load persisted settings from disk before any consumer (biometric,
     // /v1/health) reads them. Lazy::new would otherwise defer the parse
@@ -298,6 +331,15 @@ fn main() {
                     api.prevent_exit();
                 } else {
                     info!("Hawcx Desktop Agent shutting down");
+                    // Pair the panic-hook-emitted Event 1000 with a clean
+                    // shutdown event. SIEM dashboards key on the absence
+                    // of Event 1002 between Event 1001 (start) and the
+                    // next 1001 to detect crash-restart loops.
+                    eventlog::emit(
+                        eventlog::EventId::AgentShutdown,
+                        eventlog::EventSeverity::Info,
+                        format!("exit_code={}", code.unwrap_or(0)),
+                    );
                 }
             }
         });
@@ -1138,6 +1180,66 @@ fn open_path(app: &AppHandle, path: &std::path::Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Serializes every test in this binary that touches the process-
+    /// global panic hook. `std::panic::set_hook` / `take_hook` mutate
+    /// thread-shared state without internal synchronization; two tests
+    /// running concurrently can interleave their `take_hook` →
+    /// `install_panic_hook` → `set_hook(old)` triples so that one test's
+    /// panic routes through the other's capture callback. A
+    /// std::sync::Mutex (PoisonError caught and recovered) serializes
+    /// the critical section across the whole test binary. If new
+    /// panic-hook tests land they must acquire the same lock.
+    static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn install_panic_hook_routes_panic_to_emit_callback() {
+        use std::sync::{Arc, Mutex};
+
+        // Acquire the binary-wide panic-hook lock. `into_inner` recovers
+        // from a previous test that panicked while holding the guard —
+        // any prior poisoning means the global state is in an undefined
+        // shape, but the test still owns it for the duration of this
+        // critical section.
+        let _guard = PANIC_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured_clone = captured.clone();
+
+        let old_hook = std::panic::take_hook();
+        install_panic_hook(move |body: String| {
+            captured_clone.lock().unwrap().push(body);
+        });
+
+        // catch_unwind invokes the global panic hook for the unwind and
+        // then catches it. With PANIC_HOOK_TEST_LOCK held, no other
+        // panic-hook test runs concurrently; the captured callback is
+        // the sole consumer of any panic during this window. Other tests
+        // that panic NOT through catch_unwind would still abort the test
+        // process, so the captured Vec only ever sees this catch_unwind's
+        // emission.
+        let result = std::panic::catch_unwind(|| panic!("panic-hook-test-xyzzy-42"));
+
+        // Restore before any assertion so a failed assert doesn't poison
+        // the panic plumbing for the rest of the test binary.
+        std::panic::set_hook(old_hook);
+
+        assert!(result.is_err(), "catch_unwind must propagate panic state");
+        let logs = captured.lock().unwrap();
+        let matches: Vec<&String> = logs
+            .iter()
+            .filter(|s| s.contains("panic-hook-test-xyzzy-42"))
+            .collect();
+        assert_eq!(
+            matches.len(),
+            1,
+            "expected exactly one captured panic with our unique tag; got {} entries (all: {:?})",
+            matches.len(),
+            *logs
+        );
+    }
+
     #[test]
     fn relative_time_handles_missing_or_future_timestamps() {
         // Pre-field-existed records serialize last_used_at_ms = 0; the
@@ -1218,6 +1320,9 @@ mod tests {
                 _: &str,
             ) -> Result<(), crate::storage::StoreError> {
                 unimplemented!()
+            }
+            fn has_device_record(&self, _: &str, _: &str) -> bool {
+                false
             }
             fn read_replay_tuple(&self, _: &str, _: &str) -> Option<(String, String, String)> {
                 None

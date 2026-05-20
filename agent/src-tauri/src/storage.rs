@@ -97,6 +97,14 @@ pub trait KeyStore: Send + Sync {
     fn load_device_record(&self, config_id: &str, email: &str) -> Result<DeviceRecord, StoreError>;
     fn delete_device_record(&self, config_id: &str, email: &str) -> Result<(), StoreError>;
 
+    /// Cheap existence probe — does an on-disk record exist for this
+    /// `(config_id, email)` pair? Never fires Hello, never decrypts. Used
+    /// by `/v1/uak_create` to enforce idempotency: a second create for
+    /// the same account must not silently overwrite the keypair the IDP
+    /// already references. Implementations check raw file presence — no
+    /// payload integrity is verified here.
+    fn has_device_record(&self, config_id: &str, email: &str) -> bool;
+
     /// Phase A.3.1 — read the (keyset, hindex, sk2) IDP-replay tuple
     /// without firing Hello. TpmKeyStore reads the plaintext `.meta`
     /// sidecar; DpapiKeyStore decrypts the per-user record (DPAPI is not
@@ -250,6 +258,10 @@ impl KeyStore for DpapiKeyStore {
             path: path.clone(),
             source: e,
         })
+    }
+
+    fn has_device_record(&self, config_id: &str, email: &str) -> bool {
+        self.device_record_path(config_id, email).is_file()
     }
 
     fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
@@ -485,6 +497,12 @@ impl KeyStore for TpmKeyStore {
         Ok(())
     }
 
+    fn has_device_record(&self, config_id: &str, email: &str) -> bool {
+        // Presence of the .dev blob is the authoritative signal. The .meta
+        // sidecar is best-effort UI state; .dev is the encrypted record.
+        self.dev_path(config_id, email).is_file()
+    }
+
     fn read_replay_tuple(&self, config_id: &str, email: &str) -> Option<(String, String, String)> {
         // Read the plaintext .meta sidecar — no Hello, no wrap-key derive.
         let path = self.meta_path(config_id, email);
@@ -624,7 +642,23 @@ fn write_file(path: &Path, contents: &[u8]) -> Result<(), StoreError> {
             source: e,
         })?;
     }
-    std::fs::write(path, contents).map_err(|e| StoreError::Io {
+    // Atomic temp-file + rename. A crash between `fs::write(tmp)` and
+    // `fs::rename(tmp, path)` either keeps the old `path` intact (rename
+    // hasn't run) or commits the new contents whole. Without this, a
+    // partial `.dev` ciphertext (truncated mid-write by power loss or
+    // Windows Fast Shutdown) leaves an unrecoverable AEAD blob and the
+    // account silently breaks until Forget+re-enroll. Same crash-safety
+    // pattern as port_json::write and settings::save. The `.tmp` suffix
+    // appended (not substituted) so we don't collide with the `.meta`
+    // sidecar that lives next to `.dev`.
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    std::fs::write(&tmp, contents).map_err(|e| StoreError::Io {
+        path: tmp.clone(),
+        source: e,
+    })?;
+    std::fs::rename(&tmp, path).map_err(|e| StoreError::Io {
         path: path.to_path_buf(),
         source: e,
     })
@@ -848,6 +882,34 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(b, c);
+    }
+
+    #[test]
+    fn write_file_cleans_stale_tmp_companion() {
+        // A prior process crash between `fs::write(tmp)` and `fs::rename(tmp,
+        // target)` would leave a `<path>.tmp` orphan on disk. The atomic
+        // pattern (used here matches port_json::write and settings::save)
+        // overwrites that orphan on the next write_file call and renames it
+        // into place, so a fresh call leaves no `.tmp` behind. Pre-creating
+        // a stale `.tmp` and asserting it is gone after the call proves the
+        // implementation uses the tmp+rename path rather than `fs::write`
+        // directly. A non-atomic implementation would leave the stale `.tmp`
+        // untouched and the assertion would fail — the regression signal.
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let target = tmp_dir.path().join("test.dev");
+        let stale_tmp = tmp_dir.path().join("test.dev.tmp");
+
+        std::fs::write(&stale_tmp, b"STALE_GARBAGE").expect("seed stale tmp");
+        assert!(stale_tmp.exists(), "stale tmp should exist before write");
+
+        write_file(&target, b"PAYLOAD").expect("write_file");
+
+        let got = std::fs::read(&target).expect("read target");
+        assert_eq!(got, b"PAYLOAD", "target must hold new contents");
+        assert!(
+            !stale_tmp.exists(),
+            "stale .tmp must be consumed by the rename step"
+        );
     }
 
     #[test]

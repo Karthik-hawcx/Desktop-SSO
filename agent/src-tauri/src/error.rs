@@ -40,6 +40,14 @@ pub enum AgentError {
     #[error("internal agent error: {0}")]
     Internal(String),
 
+    /// 409 Conflict — the requested mutation collides with existing on-disk
+    /// state (e.g. /v1/uak_create called twice for the same (config_id,
+    /// email) where a record already exists). Used to keep state-mutating
+    /// endpoints non-destructively idempotent: a retry never silently
+    /// overwrites material the IDP still references.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Phase A.6 PR-2 — the agent's self-integrity check failed at
     /// startup, OR a kill-switch advisory (PR-3) deny-listed the
     /// running version. Hello-gated paths refuse with this error
@@ -75,6 +83,7 @@ impl IntoResponse for AgentError {
             AgentError::TpmRequired => (StatusCode::BAD_GATEWAY, "TPM_REQUIRED"),
             AgentError::UakLost => (StatusCode::PRECONDITION_FAILED, "UAK_LOST"),
             AgentError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
+            AgentError::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
             AgentError::Restricted(_) => (StatusCode::SERVICE_UNAVAILABLE, "INTEGRITY_FAILED"),
         };
 
