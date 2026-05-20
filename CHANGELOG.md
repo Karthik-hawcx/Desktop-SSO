@@ -10,6 +10,12 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
+---
+
+## Phase A.6 — Enterprise MDM deployment + TDD retrofit + deps maintenance — 2026-05-20
+
+Merge content for PRs #20–#37 (rolled out of `[Unreleased]` per the post-merge doc-discipline rule). The Phase A.6 enterprise-deployment stack — schema version, integrity check + restricted mode, kill-switch advisories, port fallback + `port.json` discovery manifest, Fast-User-Switching / RDP-disconnect session monitor, fleet-observability heartbeat, and the WiX v6 MSI installer with Active Setup per-user bootstrap + Task Scheduler supervisor + Defender Firewall exception + force-purge — plus the five-PR TDD retrofit (Task Scheduler XML regression test, firstrun + purge-helper unit tests, CLAUDE.md `Testing & TDD discipline` section, `cargo-llvm-cov` + `c8` + `vitest --coverage` CI job), the `scripts/run-demo.ps1` one-shot dev bootstrap with the AVG/corp-proxy TLS-interception workaround in `demo-app/server.js`, and the Tauri 2.11.0 → 2.11.2 CVE-2026-42184 security bump. Integrity-check + kill-switch are plumbed but inert pending PR-8 (EV Authenticode signing + real ops pubkey rotation).
+
 ### Fixed
 - **Tauri 2.11.0 → 2.11.2 (PR #37, Dependabot alert #3, CVE-2026-42184 / GHSA-7gmj-67g7-phm9, medium).** Origin-confusion bug in Tauri's IPC layer that lets remote pages invoke local-only IPC commands; fixed in 2.11.1, we land 2.11.2 (latest in the 2.x line). The agent's exposed IPC surface today is loopback-only + CORS-pinned to the demo origin (see `agent/src-tauri/src/server.rs`), so practical exploitability against the shipped agent is bounded — but Dependabot flags it and the patch is a clean `cargo update -p tauri --precise 2.11.2` (no manifest change; the `^2` constraint in `Cargo.toml` already accepts 2.11.2). Side-effect: `tauri-build` / `tauri-codegen` / `tauri-macros` → 2.6.2; `tauri-utils` → 2.9.2; `tauri-runtime` / `tauri-runtime-wry` → 2.11.2. `phf` 0.11.3 transitively drops from the lockfile (was an exclusive transitive of the old `tauri-utils` 2.9.0; the new `tauri-utils` 2.9.2 routes through the already-present `phf` 0.13.x). Verified locally: `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --all-targets` from `agent/src-tauri/` all clean (97 src-tauri unit + 4 `wix_task_xml` integration tests pass; the 14 firstrun + 13 purge-helper installer-crate tests run separately in the CI `coverage` job per TDD-retrofit PR-1).
 
