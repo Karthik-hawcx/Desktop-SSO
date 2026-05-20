@@ -89,18 +89,33 @@ pub async fn setup_handler(
             .map_err(map_hello)?;
     }
 
-    let outcome = crate::zka_a4::setup_device(
-        crate::ncrypt::default_backend(),
-        &req.config_id,
-        &req.email,
-        &req.domain,
-        &req.algorithm,
-    )
+    // spawn_blocking — zka_a4::setup_device drives the NCrypt FFI
+    // (create-or-open a TPM-resident P-256 key + sign a transcript)
+    // which can park the calling thread on TPM round-trips. Keep the
+    // tokio runtime responsive for /v1/health, heartbeat, and other
+    // requests; see uak::create_handler for the broader rationale.
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let dom = req.domain.clone();
+    let alg = req.algorithm.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::zka_a4::setup_device(crate::ncrypt::default_backend(), &cfg, &em, &dom, &alg)
+    })
+    .await
+    .map_err(|e| AgentError::Internal(format!("zka_a4::setup_device join error: {e}")))?
     .map_err(map_zka_setup)?;
 
-    state
-        .key_store
-        .save_device_record(&req.config_id, &req.email, &outcome.record)
+    // spawn_blocking — save_device_record fires Hello on TpmKeyStore.
+    // Move outcome.record into the closure; outcome's other fields
+    // (keyset_b64 / hindex_b64 / sk2_b64) are still accessible for
+    // SetupResponse below.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let record = outcome.record;
+    tokio::task::spawn_blocking(move || key_store.save_device_record(&cfg, &em, &record))
+        .await
+        .map_err(|e| AgentError::Internal(format!("save_device_record join error: {e}")))?
         .map_err(|e| AgentError::Internal(format!("uak persist failed: {e}")))?;
 
     // The keystore op has now succeeded. If Hello fired implicitly inside
@@ -144,10 +159,18 @@ pub async fn challenge_handler(
             .map_err(map_hello)?;
     }
 
-    let record = state
-        .key_store
-        .load_device_record(&req.config_id, &req.email)
-        .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
+    // spawn_blocking — load_device_record fires Hello on TpmKeyStore via
+    // unwrap_blocking_for_storage; see uak::create_handler for the
+    // runtime-starvation rationale.
+    let key_store_for_load = state.key_store.clone();
+    let cfg_for_load = req.config_id.clone();
+    let em_for_load = req.email.clone();
+    let record = tokio::task::spawn_blocking(move || {
+        key_store_for_load.load_device_record(&cfg_for_load, &em_for_load)
+    })
+    .await
+    .map_err(|e| AgentError::Internal(format!("load_device_record join error: {e}")))?
+    .map_err(|e| AgentError::Internal(format!("record load failed: {e}")))?;
 
     // Record load succeeded ⇒ if TpmKeyStore was in use, Hello fired during
     // wrap-key derivation. Update the presence cache so /v1/health reflects
@@ -166,7 +189,12 @@ pub async fn challenge_handler(
     // hits zero across a deployment, the legacy `zka::handle_device_challenge`
     // path can be safely deleted. Don't delete this log line — it's the
     // only thing that tells us when the cleanup is safe.
-    let path = if record.tpm_key_handle_name.is_empty() {
+    //
+    // Clone `tpm_key_handle_name` once up front so we can keep using it
+    // for the post-dispatch backfill after `record` may be moved into
+    // the spawn_blocking closure on the A.4 branch.
+    let tpm_key_handle_name = record.tpm_key_handle_name.clone();
+    let path = if tpm_key_handle_name.is_empty() {
         "legacy_a3_1"
     } else {
         "tpm_a4"
@@ -178,7 +206,7 @@ pub async fn challenge_handler(
         "challenge_handler dispatch"
     );
 
-    let outcome = if !record.tpm_key_handle_name.is_empty() {
+    let outcome = if !tpm_key_handle_name.is_empty() {
         // A.4 record. Guard: if NCrypt isn't available on this host (e.g.
         // record was migrated from another machine, or the TPM stack
         // disappeared), surface the typed error instead of panicking
@@ -191,13 +219,26 @@ pub async fn challenge_handler(
                 "combinedsalt required for A.4 records".into(),
             ));
         }
-        match crate::zka_a4::handle_device_challenge(
-            crate::ncrypt::default_backend(),
-            &record,
-            &req.challenge,
-            &req.combinedsalt,
-            &req.domain,
-        ) {
+        // spawn_blocking — zka_a4::handle_device_challenge calls into NCrypt
+        // (sign on the TPM-resident UAK) which can park the calling thread
+        // on the TPM round-trip. Move `record` into the closure; we already
+        // captured `tpm_key_handle_name` above for post-dispatch use.
+        let challenge = req.challenge.clone();
+        let combinedsalt = req.combinedsalt.clone();
+        let domain = req.domain.clone();
+        let record_a4 = record;
+        let challenge_result = tokio::task::spawn_blocking(move || {
+            crate::zka_a4::handle_device_challenge(
+                crate::ncrypt::default_backend(),
+                &record_a4,
+                &challenge,
+                &combinedsalt,
+                &domain,
+            )
+        })
+        .await
+        .map_err(|e| AgentError::Internal(format!("handle_device_challenge join error: {e}")))?;
+        match challenge_result {
             Ok(o) => o,
             Err(e) => {
                 let mapped = map_zka_setup(e);
@@ -210,7 +251,10 @@ pub async fn challenge_handler(
                 // proceeds as a fresh device → IDP triggers OTP-driven
                 // re-enrollment. Failure to delete is non-fatal (we still
                 // surface UAK_LOST to the SDK; the orphan just lingers on
-                // disk until manual Forget).
+                // disk until manual Forget). Not wrapped in spawn_blocking
+                // — `delete_device_record` is filesystem-only (no Hello,
+                // no NCrypt) so the brief sync call is acceptable on the
+                // error path.
                 if matches!(mapped, AgentError::UakLost) {
                     if let Err(de) = state
                         .key_store
@@ -248,6 +292,8 @@ pub async fn challenge_handler(
             }
         }
     } else {
+        // Legacy A.3.1 path — pure-Rust X25519 / HKDF / Ed25519 work, no
+        // Hello, no NCrypt. Synchronous call is fine.
         crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
             .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?
     };
@@ -259,12 +305,11 @@ pub async fn challenge_handler(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    // Pass the loaded record's tpm_key_handle_name so TpmKeyStore can
+    // Pass the previously-captured tpm_key_handle_name so TpmKeyStore can
     // backfill it into the plaintext .meta sidecar for records enrolled
     // before that field was added. Without this, the dashboard's phase
     // pill mis-renders pre-PR-15 A.4 records as A.3.1.
-    let backfill =
-        (!record.tpm_key_handle_name.is_empty()).then_some(record.tpm_key_handle_name.as_str());
+    let backfill = (!tpm_key_handle_name.is_empty()).then_some(tpm_key_handle_name.as_str());
     if let Err(e) = state
         .key_store
         .touch_last_used(&req.config_id, &req.email, now_ms, backfill)

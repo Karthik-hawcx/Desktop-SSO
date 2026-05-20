@@ -169,9 +169,22 @@ pub async fn create_handler(
         expires_at_ms: 0,
     };
 
-    state
-        .key_store
-        .save_device_record(&req.config_id, &req.email, &record)
+    // spawn_blocking around save_device_record — TpmKeyStore fires
+    // Windows Hello synchronously via wrap_blocking_for_storage, which
+    // parks the calling thread for the full user-interaction window
+    // (5-30s typical). Without spawn_blocking, two concurrent stalled
+    // prompts on the default multi-thread tokio runtime starve the
+    // workers serving /v1/health, the heartbeat loop, and every other
+    // HTTP path. spawn_blocking moves the work to the dedicated blocking
+    // pool (tokio default: 512 threads) so the async runtime keeps
+    // responding to other requests while Hello waits on the user.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let rec = record;
+    tokio::task::spawn_blocking(move || key_store.save_device_record(&cfg, &em, &rec))
+        .await
+        .map_err(|e| AgentError::Internal(format!("save_device_record join error: {e}")))?
         .map_err(|e| AgentError::Internal(format!("uak persist failed: {e}")))?;
 
     if let Some(handle) = state.app_handle.get() {
@@ -245,12 +258,15 @@ pub async fn lookup_handler(
     }
 
     // Legacy / A.3 path: unwrap the DeviceRecord (fires Hello on
-    // TpmKeyStore). Used by the deprecated /v1/uak_derive consumers that
-    // need the UAK public key.
-    match state
-        .key_store
-        .load_device_record(&req.config_id, &req.email)
-    {
+    // TpmKeyStore). spawn_blocking — see create_handler for the
+    // runtime-starvation rationale.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let load_result = tokio::task::spawn_blocking(move || key_store.load_device_record(&cfg, &em))
+        .await
+        .map_err(|e| AgentError::Internal(format!("load_device_record join error: {e}")))?;
+    match load_result {
         Ok(record) => {
             let public_x25519 = X25519Public::from(&X25519Secret::from(record.uak_secret));
             let jwk = x25519_public_to_jwk(&public_x25519.to_bytes());
@@ -297,9 +313,14 @@ pub async fn derive_handler(
             .map_err(map_hello)?;
     }
 
-    let record = state
-        .key_store
-        .load_device_record(&req.config_id, &req.email)
+    // spawn_blocking — load_device_record fires Hello on TpmKeyStore;
+    // see create_handler for the runtime-starvation rationale.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let record = tokio::task::spawn_blocking(move || key_store.load_device_record(&cfg, &em))
+        .await
+        .map_err(|e| AgentError::Internal(format!("load_device_record join error: {e}")))?
         .map_err(|e| AgentError::Internal(format!("uak load failed: {e}")))?;
 
     // Record load succeeded ⇒ if TpmKeyStore was in use, Hello fired during
@@ -340,10 +361,18 @@ pub async fn delete_handler(
     // Pre-check existence so the response carries a useful reason on miss.
     // Capture the TPM key name (if any) before deletion so we can wipe the
     // NCrypt-resident UAK after the on-disk record is gone (Phase A.4).
-    let tpm_name = match state
-        .key_store
-        .load_device_record(&req.config_id, &req.email)
-    {
+    // spawn_blocking — load_device_record fires Hello on TpmKeyStore
+    // (the deferred IVV finding "delete fires unexpected Hello" still
+    // applies; not closed here, but at least the prompt doesn't park
+    // a tokio worker). See create_handler for the runtime-starvation
+    // rationale.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    let load_outcome = tokio::task::spawn_blocking(move || key_store.load_device_record(&cfg, &em))
+        .await
+        .map_err(|e| AgentError::Internal(format!("load_device_record join error: {e}")))?;
+    let tpm_name = match load_outcome {
         Ok(record) => record.tpm_key_handle_name,
         Err(_) => {
             return Ok(Json(DeleteResponse {
@@ -353,13 +382,27 @@ pub async fn delete_handler(
         }
     };
 
-    state
-        .key_store
-        .delete_device_record(&req.config_id, &req.email)
+    // spawn_blocking — file I/O is fast, but consistent with the rest
+    // of the handler and matches how delete_tpm_key (NCrypt) is wrapped
+    // immediately below.
+    let key_store = state.key_store.clone();
+    let cfg = req.config_id.clone();
+    let em = req.email.clone();
+    tokio::task::spawn_blocking(move || key_store.delete_device_record(&cfg, &em))
+        .await
+        .map_err(|e| AgentError::Internal(format!("delete_device_record join error: {e}")))?
         .map_err(|e| AgentError::Internal(format!("uak delete failed: {e}")))?;
 
     if !tpm_name.is_empty() {
-        if let Err(e) = state.key_store.delete_tpm_key(&tpm_name) {
+        // spawn_blocking — delete_tpm_key is an NCrypt FFI call that
+        // can briefly block on a TPM round-trip; keep the runtime
+        // responsive.
+        let key_store = state.key_store.clone();
+        let name = tpm_name.clone();
+        let result = tokio::task::spawn_blocking(move || key_store.delete_tpm_key(&name))
+            .await
+            .map_err(|e| AgentError::Internal(format!("delete_tpm_key join error: {e}")))?;
+        if let Err(e) = result {
             // Don't propagate: the on-disk record is already gone. Log and
             // continue so the user's "Forget" action completes even if the
             // TPM key delete failed (TPM may be locked or unavailable).
