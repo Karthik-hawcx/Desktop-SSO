@@ -27,7 +27,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +71,7 @@ impl HeartbeatPayload {
     /// cache lookup + key-store list. Cheap enough to call on every
     /// 60s tick.
     pub fn snapshot(state: &AppState, started_at_ms: i64) -> Self {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(started_at_ms);
+        let now_ms = crate::crypto::now_ms();
         let uptime_secs = ((now_ms.saturating_sub(started_at_ms)) / 1000).max(0) as u64;
 
         let tpm_available = crate::ncrypt::is_available();
@@ -145,12 +142,7 @@ pub fn write(payload: &HeartbeatPayload) -> Result<(), std::io::Error> {
 /// returned on every subsequent call.
 fn started_at_ms() -> i64 {
     static STARTED_AT: OnceLock<i64> = OnceLock::new();
-    *STARTED_AT.get_or_init(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    })
+    *STARTED_AT.get_or_init(crate::crypto::now_ms)
 }
 
 /// Spawn the 60s heartbeat loop on the agent's tokio runtime.

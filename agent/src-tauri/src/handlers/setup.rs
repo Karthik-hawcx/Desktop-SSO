@@ -294,17 +294,23 @@ pub async fn challenge_handler(
     } else {
         // Legacy A.3.1 path — pure-Rust X25519 / HKDF / Ed25519 work, no
         // Hello, no NCrypt. Synchronous call is fine.
-        crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
-            .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?
+        //
+        // `zka::handle_device_challenge` is `#[deprecated]` so this site
+        // opts into the warning with `#[allow(deprecated)]`. The function
+        // is the last live call site of the legacy sign path; when
+        // `path="legacy_a3_1"` logs hit zero across a deployment this
+        // whole `else` branch + the deprecated function can both be
+        // deleted.
+        #[allow(deprecated)]
+        let outcome = crate::zka::handle_device_challenge(&record, &req.challenge, &req.domain)
+            .map_err(|e| AgentError::Internal(format!("zka sign failed: {e}")))?;
+        outcome
     };
 
     // Bump last_used_at_ms in the picker sidecar and tell the tray to
     // rebuild its Accounts submenu so "X ago" reflects this sign-in.
     // Best-effort — never fail the sign-in over picker metadata.
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = crate::crypto::now_ms();
     // Pass the previously-captured tpm_key_handle_name so TpmKeyStore can
     // backfill it into the plaintext .meta sidecar for records enrolled
     // before that field was added. Without this, the dashboard's phase
@@ -345,20 +351,21 @@ fn map_hello(e: BiometricError) -> AgentError {
 
 /// Maps `ZkaError` from the A.4 path to the agent's HTTP error vocabulary.
 ///
-/// One truly typed arm, two stringly-typed arms (still on
-/// `NCryptError::*` `Display` strings via `msg.contains()` — TODO:
-/// promote to typed once the NCrypt error surface stabilizes), and a
-/// wildcard fallback for everything else:
+/// All three actionable cases are now matched on typed enum variants
+/// (no more `msg.contains(...)` dispatch — promoted in IVV-cleanup-
+/// batch-1 via `impl From<NCryptError> for ZkaError` in `zka.rs`):
 /// - `ZkaError::UakLost` → `AgentError::UakLost` (HTTP 412 UAK_LOST).
-///   Typed. The persistent NCrypt UAK named in this record is gone —
-///   TPM clear, Windows feature update, or the `.dev` blob copied from
-///   another box. The SDK should fall through to OTP-driven re-enrollment.
-/// - `ZkaError::Tpm("…TPM 2.0 required…")` → `AgentError::TpmRequired`
-///   (HTTP 502 TPM_REQUIRED). Stringly-typed.
-/// - `ZkaError::Tpm("…user declined…")` → `AgentError::HelloDeclined`
-///   (HTTP 401). Stringly-typed; matches `map_hello`'s existing
-///   biometric-gate behavior.
-/// - `_` → `AgentError::Internal` (HTTP 500). Wildcard catch-all.
+///   The persistent NCrypt UAK named in this record is gone — TPM
+///   clear, Windows feature update, or the `.dev` blob copied from
+///   another box. The SDK should fall through to OTP-driven
+///   re-enrollment.
+/// - `ZkaError::TpmRequired` → `AgentError::TpmRequired` (HTTP 502
+///   TPM_REQUIRED). TPM 2.0 unavailable on this host.
+/// - `ZkaError::UserDeclined` → `AgentError::HelloDeclined` (HTTP 401).
+///   Matches `map_hello`'s biometric-gate behavior for cancelled-by-
+///   user prompts during TPM-bound operations.
+/// - `_` → `AgentError::Internal` (HTTP 500). Wildcard catch-all (e.g.
+///   HRESULT failures, malformed key material, base64 decode failures).
 ///
 /// On a TPM-less Windows box, every new enrollment attempt returns 502
 /// TPM_REQUIRED — there is no A.3.1 enrollment fallback (it was retired
@@ -367,12 +374,8 @@ fn map_hello(e: BiometricError) -> AgentError {
 fn map_zka_setup(e: crate::zka::ZkaError) -> AgentError {
     match &e {
         crate::zka::ZkaError::UakLost => AgentError::UakLost,
-        crate::zka::ZkaError::Tpm(msg) if msg.contains("TPM 2.0 required") => {
-            AgentError::TpmRequired
-        }
-        crate::zka::ZkaError::Tpm(msg) if msg.contains("user declined") => {
-            AgentError::HelloDeclined
-        }
+        crate::zka::ZkaError::TpmRequired => AgentError::TpmRequired,
+        crate::zka::ZkaError::UserDeclined => AgentError::HelloDeclined,
         _ => AgentError::Internal(format!("zka_a4 op failed: {e}")),
     }
 }

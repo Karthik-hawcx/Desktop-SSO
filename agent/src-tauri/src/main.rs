@@ -571,10 +571,7 @@ fn build_accounts_submenu(
                 None::<&str>,
             )?;
             builder = builder.item(&header).separator();
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let now_ms = crate::crypto::now_ms();
             for a in accounts {
                 let id = forget_id_for(&a.config_id, &a.email);
                 let last_used = format_relative_time(now_ms, a.last_used_at_ms);
@@ -1000,10 +997,7 @@ pub(crate) fn build_diagnostics_bundle(state: &state::AppState) -> Result<String
 
     let mut out = String::with_capacity(4096);
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = crate::crypto::now_ms();
 
     let _ = writeln!(out, "Hawcx Desktop Agent — diagnostics");
     let _ = writeln!(out, "==================================");

@@ -55,6 +55,28 @@ pub fn signing_key_from_bytes(bytes: &[u8]) -> Result<SigningKey, CryptoError> {
     Ok(SigningKey::from_bytes(&arr))
 }
 
+/// Current Unix wall-clock time as integer milliseconds.
+///
+/// Replaces the `SystemTime::now().duration_since(UNIX_EPOCH).map(|d|
+/// d.as_millis() as i64).unwrap_or(0)` pattern that was duplicated 8+
+/// times across `main.rs`, `heartbeat.rs`, `port_json.rs`, `zka.rs`,
+/// `zka_a4.rs`, `storage.rs::tests`, and the two HTTP handlers. The
+/// `unwrap_or(0)` fallback is consistent across all prior call sites —
+/// a monotonic-clock error mid-process is vanishingly rare and the few
+/// callers that observe a zero (e.g. `last_used_at_ms`) already handle
+/// the `0` sentinel as "no data" per existing semantics. Returning `i64`
+/// (rather than `u128` or `u64`) is deliberate: `DeviceRecord::
+/// enrolled_at_ms`, `AccountSummary::last_used_at_ms`, the Tauri
+/// dashboard's `Date(ms)` JS bridge, and the diagnostics-bundle's
+/// `format_relative_time` all already use signed milliseconds.
+pub fn now_ms() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,5 +128,24 @@ mod tests {
     #[test]
     fn decode_challenge_rejects_garbage() {
         assert!(decode_challenge("===not-base64===").is_err());
+    }
+
+    #[test]
+    fn now_ms_is_close_to_current_time_and_monotonic() {
+        // Sanity: the returned value sits within a sensible Unix-millis
+        // band (after 2020-01-01, before 2100-01-01) and a second call
+        // never goes backwards. Anything else would indicate a broken
+        // monotonic clock or a wraparound bug in the `as i64` cast.
+        let a = now_ms();
+        let b = now_ms();
+        assert!(
+            a >= 1_577_836_800_000, // 2020-01-01 UTC in ms
+            "now_ms() = {a} is before 2020 — clock or cast broken"
+        );
+        assert!(
+            a < 4_102_444_800_000, // 2100-01-01 UTC in ms
+            "now_ms() = {a} is after 2100 — clock or cast broken"
+        );
+        assert!(b >= a, "now_ms() must not go backwards across calls");
     }
 }

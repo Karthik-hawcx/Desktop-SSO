@@ -29,8 +29,27 @@ pub enum ZkaError {
     Hkdf,
     #[error("invalid input: {0}")]
     Invalid(String),
+    /// Catch-all for NCrypt errors that don't have a dedicated typed
+    /// variant (e.g. HRESULT failures, malformed key material). The
+    /// `setup.rs::map_zka_setup` HTTP-status mapping treats this as
+    /// `AgentError::Internal` (500). Prefer the typed variants below
+    /// for cases that need a specific HTTP status.
     #[error("TPM operation failed: {0}")]
     Tpm(String),
+    /// TPM 2.0 unavailable on this host (e.g. no `KeyCredentialManager`
+    /// or `MS_PLATFORM_CRYPTO_PROVIDER` is missing). Maps to
+    /// `AgentError::TpmRequired` (HTTP 502). Promoted from a stringly-
+    /// typed `Tpm("…TPM 2.0 required…")` branch to a typed variant in
+    /// IVV-cleanup-batch-1 so the HTTP-status dispatch in
+    /// `setup.rs::map_zka_setup` no longer relies on `msg.contains()`.
+    #[error("Microsoft Platform Crypto Provider unavailable on this device — TPM 2.0 required")]
+    TpmRequired,
+    /// User declined the Windows Hello prompt during a TPM-bound
+    /// operation. Maps to `AgentError::HelloDeclined` (HTTP 401).
+    /// Promoted from a stringly-typed `Tpm("…user declined…")` branch
+    /// (IVV-cleanup-batch-1).
+    #[error("user declined the Windows Hello prompt or device is locked out")]
+    UserDeclined,
     /// Persistent NCrypt UAK named in the `DeviceRecord` is gone (TPM
     /// clear, Windows feature update, blob copied to a different machine,
     /// or `certutil -delkey` from an admin shell). Caller should treat
@@ -38,6 +57,26 @@ pub enum ZkaError {
     /// re-enrollment path. See `AgentError::UakLost`.
     #[error("TPM-resident UAK not found on this device")]
     UakLost,
+}
+
+impl From<crate::ncrypt::NCryptError> for ZkaError {
+    /// Typed lift from the NCrypt FFI error surface into ZKA's error
+    /// vocabulary. Preserves the three actionable variants (TpmRequired,
+    /// UserDeclined, NotFound → UakLost) so the HTTP-status dispatch
+    /// in `setup.rs::map_zka_setup` can pattern-match on the typed
+    /// variant instead of `msg.contains(...)` on a Display string. Any
+    /// new NCryptError variant added in the future falls through to
+    /// `Tpm(String)` (HTTP 500) by default; the dispatch table at
+    /// `map_zka_setup` should be extended if a more specific HTTP
+    /// status is appropriate.
+    fn from(e: crate::ncrypt::NCryptError) -> Self {
+        match e {
+            crate::ncrypt::NCryptError::TpmRequired => ZkaError::TpmRequired,
+            crate::ncrypt::NCryptError::UserDeclined => ZkaError::UserDeclined,
+            crate::ncrypt::NCryptError::NotFound(_) => ZkaError::UakLost,
+            other => ZkaError::Tpm(other.to_string()),
+        }
+    }
 }
 
 const HKDF_LEN: usize = 32; // 256-bit derived keys
@@ -283,6 +322,14 @@ pub struct ChallengeOutcome {
 /// recipe (a useful regression baseline). `#[allow(dead_code)]` so
 /// clippy doesn't trip on the unused public symbol.
 #[allow(dead_code)]
+#[deprecated(note = "Legacy A.3.1 enrollment path (Phase A.4 supersedes it). New \
+            enrollments use `zka_a4::setup_device` (TPM-resident NCrypt UAK). \
+            This function remains for historical reference / regression tests \
+            only; no live caller invokes it. It will be removed once \
+            `zka::handle_device_challenge` (the corresponding sign path for \
+            pre-A.4 records still on disk) also has zero live callers — see \
+            the `path=\"legacy_a3_1\"` log line in \
+            `setup.rs::challenge_handler` for the operational signal.")]
 /// Generates a fresh UAK, peer keypair, Ed25519 signing keypair; derives
 /// sk0/sk1/sk2/hds/dfp; builds keyset + hindex; returns the SDK-bound
 /// tuple plus the persistable record.
@@ -385,10 +432,7 @@ pub fn setup_device(
     let hindex_b64 = STANDARD.encode(hindex);
     let sk2_b64 = STANDARD.encode(sk2);
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = crate::crypto::now_ms();
 
     let record = DeviceRecord {
         schema_version: DeviceRecord::SUPPORTED_SCHEMA_VERSION,
@@ -417,6 +461,18 @@ pub fn setup_device(
     })
 }
 
+#[deprecated(
+    note = "Legacy A.3.1 sign path (Phase A.4 supersedes it). Newly-created \
+            records (post-PR-3) carry a non-empty `tpm_key_handle_name` and \
+            route through `zka_a4::handle_device_challenge` (TPM-resident \
+            UAK). This function remains for pre-A.4 records still on disk — \
+            when the `path=\"legacy_a3_1\"` log line in \
+            `setup.rs::challenge_handler` hits zero across a deployment, \
+            this function and the `else` branch that calls it can both be \
+            deleted. Until then the live call site in \
+            `setup.rs::challenge_handler` uses `#[allow(deprecated)]` to \
+            opt into the warning."
+)]
 /// Phase A.3.1 — sign an IDP-issued challenge with the Ed25519 secret
 /// stored in the record. Hello gating happens at the handler layer
 /// (challenge_handler) — this function is pure crypto.
@@ -520,6 +576,7 @@ pub(crate) fn hkdf_expand(
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // tests exercise the deprecated legacy A.3.1 path
 mod tests {
     use super::*;
 
@@ -905,5 +962,34 @@ mod tests {
         assert_eq!(sk0_a.len(), 32);
         assert_eq!(sk2_a.len(), 32);
         assert_eq!(ss_a.len(), 32);
+    }
+
+    #[test]
+    fn ncrypt_error_converts_to_typed_zka_variants() {
+        // IVV-medium: setup.rs::map_zka_setup used to dispatch on
+        // ZkaError::Tpm(msg).contains("TPM 2.0 required") and
+        // .contains("user declined") — a stringly-typed branch that
+        // would silently fall through to AgentError::Internal (500) the
+        // moment a future maintainer touched NCryptError's Display
+        // messages. The fix promotes typed ZkaError::TpmRequired /
+        // UserDeclined variants and a From<NCryptError> impl so the
+        // `?` operator preserves the typed information across the
+        // NCrypt → ZKA boundary.
+        use crate::ncrypt::NCryptError;
+        let z: ZkaError = NCryptError::TpmRequired.into();
+        assert!(matches!(z, ZkaError::TpmRequired));
+        let z: ZkaError = NCryptError::UserDeclined.into();
+        assert!(matches!(z, ZkaError::UserDeclined));
+        // NotFound continues to map to UakLost (existing recovery path
+        // in zka_a4.rs::handle_device_challenge — must stay typed).
+        let z: ZkaError = NCryptError::NotFound("any-name".into()).into();
+        assert!(matches!(z, ZkaError::UakLost));
+        // Hresult is the catch-all that still erases to Tpm(String).
+        let z: ZkaError = NCryptError::Hresult {
+            hresult: 0xDEAD_BEEFu32 as i32,
+            context: "test",
+        }
+        .into();
+        assert!(matches!(z, ZkaError::Tpm(_)));
     }
 }

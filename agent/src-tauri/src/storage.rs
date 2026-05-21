@@ -957,13 +957,9 @@ mod tests {
 
     fn fresh_uak_record(config_id: &str, email: &str) -> crate::zka::DeviceRecord {
         use rand::rngs::OsRng;
-        use std::time::{SystemTime, UNIX_EPOCH};
         use x25519_dalek::StaticSecret;
         let secret = StaticSecret::random_from_rng(OsRng);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let now_ms = crate::crypto::now_ms();
         crate::zka::DeviceRecord {
             schema_version: crate::zka::DeviceRecord::SUPPORTED_SCHEMA_VERSION,
             config_id: config_id.into(),

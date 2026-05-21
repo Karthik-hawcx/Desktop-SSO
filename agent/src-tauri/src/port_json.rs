@@ -32,7 +32,6 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -84,10 +83,7 @@ impl PortManifest {
             let _ = write!(s, "{:02x}", b);
             s
         });
-        let issued_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let issued_at_ms = crate::crypto::now_ms();
         Self {
             schema_version: 1,
             port,

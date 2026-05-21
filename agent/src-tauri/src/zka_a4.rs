@@ -68,15 +68,14 @@ pub fn setup_device(
     let key_name = compute_uak_name(config_id, user_id);
     let uak = backend
         .create_or_open_uak(&key_name)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // 2. Generate ephemeral peer P-256 keypair (in-memory, dropped after
     //    one ECDH). The peer secret is never persisted; only its public
     //    key feeds the recipe's hindex transcript and gets stored on disk
     //    so we can re-derive SS at challenge time.
-    let (peer_secret, peer_public_sec1) = backend
-        .ephemeral_p256_keypair()
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+    let (peer_secret, peer_public_sec1) =
+        backend.ephemeral_p256_keypair().map_err(ZkaError::from)?;
     drop(peer_secret);
 
     // 3. ECDH inside the TPM. The SS handle stays opaque — we only
@@ -84,7 +83,7 @@ pub fn setup_device(
     //    (Profile §3, §12).
     let secret = backend
         .secret_agreement(&uak, &peer_public_sec1)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // 4. Salts + IVs.
     let mut salt0 = [0u8; 32];
@@ -103,19 +102,19 @@ pub fn setup_device(
     // 5. HKDF chain — derive directly from the SS handle.
     let sk0 = backend
         .derive_hkdf(&secret, &salt0, INFO_SYMMETRICKEY0)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
     let sk2 = backend
         .derive_hkdf(&secret, &salt1, b"Symmetrickey2")
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
     let hds = backend
         .derive_hkdf(&secret, &salt2, b"HDS")
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
     // Profile §5 step 19: SS is unexported, so the v1 spec's "include SS
     // bytes in the registration hash" is replaced by SS_tag = HKDF(SS,
     // "", "H_I_binding"). Distinguished from v1 by AlgoType.
     let ss_tag = backend
         .derive_hkdf(&secret, b"", b"H_I_binding")
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // 6. Ed25519 keypair (Profile §5 step 9-12). Generate the seed,
     //    then 2-of-2 XOR-split with d_server. d_client gets wrapped
@@ -141,7 +140,7 @@ pub fn setup_device(
     let combinedprs_hash: [u8; 32] = Sha256::digest(&combinedprs).into();
     let sk1 = backend
         .derive_hkdf(&secret, &combinedprs_hash, INFO_SYMMETRICKEY1)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
     let encrypted_salt0 = aes_gcm_encrypt(&sk1, &iv1, &salt0, &[])?;
     let mut combinedsalt = Vec::with_capacity(iv1.len() + encrypted_salt0.len());
     combinedsalt.extend_from_slice(&iv1);
@@ -181,10 +180,7 @@ pub fn setup_device(
     let hindex_b64 = STANDARD.encode(hindex);
     let sk2_b64 = STANDARD.encode(*sk2);
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
+    let now_ms = crate::crypto::now_ms();
 
     // 10. DeviceRecord persists peer_public + iv0 + combinedprs +
     //     tpm_key_handle_name. Profile §4: only ciphertexts and non-secret
@@ -264,7 +260,7 @@ pub fn handle_device_challenge(
         })?;
     let secret = backend
         .secret_agreement(&uak, &record.peer_public)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // The IDP returns the inner ciphertext of `keyset` minus Pus, which
     // for an A.4 enrollment is `combinedsalt || d_server` — see profile
@@ -289,7 +285,7 @@ pub fn handle_device_challenge(
     let combinedprs_hash: [u8; 32] = Sha256::digest(&record.combinedprs).into();
     let sk1 = backend
         .derive_hkdf(&secret, &combinedprs_hash, INFO_SYMMETRICKEY1)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // Step 2: decrypt combinedsalt → salt0. Format: iv1 || AES-GCM(sk1, iv1, salt0).
     if combinedsalt.len() < 12 {
@@ -310,7 +306,7 @@ pub fn handle_device_challenge(
     // Step 3: SK0 = HKDF(SS, salt0, "Symmetrickey0").
     let sk0 = backend
         .derive_hkdf(&secret, &salt0, INFO_SYMMETRICKEY0)
-        .map_err(|e| ZkaError::Tpm(e.to_string()))?;
+        .map_err(ZkaError::from)?;
 
     // Step 4: decrypt combinedprs → d_client.
     let d_client_bytes = aes_gcm_decrypt(&sk0, &record.iv0, &record.combinedprs, &[])?;

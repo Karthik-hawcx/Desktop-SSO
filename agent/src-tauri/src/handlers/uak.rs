@@ -165,7 +165,7 @@ pub async fn create_handler(
         keyset_b64: String::new(),
         hindex_b64: String::new(),
         sk2_b64: String::new(),
-        enrolled_at_ms: chrono_now_ms(),
+        enrolled_at_ms: crate::crypto::now_ms(),
         expires_at_ms: 0,
     };
 
@@ -196,14 +196,6 @@ pub async fn create_handler(
     Ok(Json(CreateResponse {
         public_jwk: x25519_public_to_jwk(&public_bytes),
     }))
-}
-
-fn chrono_now_ms() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 pub async fn lookup_handler(
