@@ -65,11 +65,16 @@ use thiserror::Error;
 /// which point the placeholder concern goes away — but the
 /// `verify_strict` dependency remains permanent. Do not switch to
 /// non-strict verification.
-const TRUSTED_OPS_KEYS_RAW: &[[u8; 32]] = &[
-    // PR-3 PLACEHOLDER — see comment above. Rotated to the real ops
-    // public key during PR-8.
-    [0u8; 32],
-];
+// PR-3 PLACEHOLDER — the all-zeros key is a low-order point that
+// `verify_strict` correctly rejects, so the kill-switch channel is
+// functionally disabled today. Populated with real ops public keys
+// (one per holder) during the ceremony documented in
+// `docs/ADVISORY-KEY-CEREMONY.md` (GA prereq #9b). The ceremony lands
+// 2+ entries — one per key-holder — to enable overlap rotation; the
+// rotation invariants are pinned by `rotation_overlap_both_old_and_new_keys_verify`
+// and `signature_from_a_revoked_key_does_not_verify_post_rotation` in
+// the test module below.
+const TRUSTED_OPS_KEYS_RAW: &[[u8; 32]] = &[[0u8; 32]];
 
 fn trusted_keys() -> Vec<VerifyingKey> {
     TRUSTED_OPS_KEYS_RAW
@@ -485,5 +490,120 @@ mod tests {
         let m = check_running_version(&payload, "1.0.0").expect("match");
         assert_eq!(m.reason, "test deny");
         assert_eq!(m.advisory_url, "https://example.com/advisories/x");
+    }
+
+    // ----- GA prereq #9b — publishing-pipeline regression guards -----
+    //
+    // These tests pin properties of the **complete publish pipeline**
+    // (sign → encode → fetch → decode → verify) that the operational
+    // runbook at `docs/ADVISORY-KEY-CEREMONY.md` depends on. The unit
+    // tests above prove the verify side accepts a freshly-signed
+    // envelope. These additionally pin the rotation invariants
+    // (overlap, post-rotation rejection) and the byte-determinism
+    // invariant that the runbook's "publish once, verify many"
+    // semantics require.
+
+    /// Rotation overlap (PR 1 of a rotation cycle): both old + new
+    /// keys are in `TRUSTED_OPS_KEYS_RAW`, so an envelope signed by
+    /// EITHER key must verify. If a future "optimization" makes
+    /// verification short-circuit on the first key only, this catches
+    /// it. See `docs/ADVISORY-KEY-CEREMONY.md` "Rotation".
+    #[test]
+    fn rotation_overlap_both_old_and_new_keys_verify() {
+        let old_key = SigningKey::generate(&mut OsRng);
+        let new_key = SigningKey::generate(&mut OsRng);
+        let trust_anchor = vec![old_key.verifying_key(), new_key.verifying_key()];
+
+        // Sign with the OLD key (advisory issued just before rotation).
+        let payload = AdvisoryPayload {
+            schema_version: 1,
+            issued_at: "2026-05-21T12:00:00Z".into(),
+            advisories: vec![],
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let envelope_old = AdvisoryEnvelope {
+            envelope_version: 1,
+            payload_b64: BASE64.encode(&payload_bytes),
+            signature_b64: BASE64.encode(old_key.sign(&payload_bytes).to_bytes()),
+        };
+        parse_and_verify(&serde_json::to_vec(&envelope_old).unwrap(), &trust_anchor)
+            .expect("old key trusted during overlap");
+
+        // Sign with the NEW key (advisory issued just after rotation).
+        let envelope_new = AdvisoryEnvelope {
+            envelope_version: 1,
+            payload_b64: BASE64.encode(&payload_bytes),
+            signature_b64: BASE64.encode(new_key.sign(&payload_bytes).to_bytes()),
+        };
+        parse_and_verify(&serde_json::to_vec(&envelope_new).unwrap(), &trust_anchor)
+            .expect("new key trusted during overlap");
+    }
+
+    /// Post-rotation revocation (PR 2 of a rotation cycle): the old
+    /// key has been removed from `TRUSTED_OPS_KEYS_RAW`. An envelope
+    /// signed by the old key MUST NOT verify against the post-rotation
+    /// trust anchor. This is the property that makes the rotation
+    /// actually rotate — without it, a compromised retired key would
+    /// remain a fleet-compromise vector.
+    #[test]
+    fn signature_from_a_revoked_key_does_not_verify_post_rotation() {
+        let old_key = SigningKey::generate(&mut OsRng);
+        let new_key = SigningKey::generate(&mut OsRng);
+        // Trust anchor reflects post-PR-2 state: only the new key.
+        let trust_anchor = vec![new_key.verifying_key()];
+
+        let payload = AdvisoryPayload {
+            schema_version: 1,
+            issued_at: "2026-05-21T12:00:00Z".into(),
+            advisories: vec![],
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let envelope = AdvisoryEnvelope {
+            envelope_version: 1,
+            payload_b64: BASE64.encode(&payload_bytes),
+            signature_b64: BASE64.encode(old_key.sign(&payload_bytes).to_bytes()),
+        };
+        assert!(
+            parse_and_verify(&serde_json::to_vec(&envelope).unwrap(), &trust_anchor).is_err(),
+            "envelope signed by a removed key must NOT verify"
+        );
+    }
+
+    /// Byte-determinism: signing the same payload with the same key
+    /// twice produces the same envelope bytes. Ed25519 is deterministic
+    /// per RFC 8032 §5.1.6 (the per-message nonce is HKDF-derived from
+    /// the secret + message), so the signature is identical. Serde's
+    /// JSON serialization is field-order-stable because it follows the
+    /// struct's declared field order. If a future serde version, a
+    /// `#[serde(serialize = "...")]` attribute, or a non-deterministic
+    /// signing scheme breaks this, the runbook's "sign once, publish,
+    /// verify many" pipeline silently produces inconsistent artifacts.
+    #[test]
+    fn envelope_is_byte_stable_across_independent_signings() {
+        let key = SigningKey::generate(&mut OsRng);
+        let payload = AdvisoryPayload {
+            schema_version: 1,
+            issued_at: "2026-05-21T12:00:00Z".into(),
+            advisories: vec![],
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let envelope = |sig: &[u8]| AdvisoryEnvelope {
+            envelope_version: 1,
+            payload_b64: BASE64.encode(&payload_bytes),
+            signature_b64: BASE64.encode(sig),
+        };
+        let sig_a = key.sign(&payload_bytes);
+        let sig_b = key.sign(&payload_bytes);
+        assert_eq!(
+            sig_a.to_bytes(),
+            sig_b.to_bytes(),
+            "Ed25519 must be deterministic"
+        );
+        let env_a = serde_json::to_vec(&envelope(&sig_a.to_bytes())).unwrap();
+        let env_b = serde_json::to_vec(&envelope(&sig_b.to_bytes())).unwrap();
+        assert_eq!(
+            env_a, env_b,
+            "envelope serialization must be field-order-stable"
+        );
     }
 }
