@@ -218,6 +218,14 @@ fn main() {
         info!(integrity = ?integrity, "Self-integrity check passed");
     }
 
+    // GA prereq #10 — per-session bearer token. Generated once per
+    // agent process from OS-CSPRNG; mirrored into port.json so SDK
+    // consumers can read it alongside the bound port + cert hash. No
+    // routes mount the auth middleware yet — this PR ships the
+    // plumbing so a follow-up can flip enforcement on after the SDK
+    // wires reading + sending the header. See state::generate_bearer_token.
+    let bearer_token = Arc::new(state::generate_bearer_token());
+
     let app_state = state::AppState {
         config: Arc::clone(&cfg),
         idp,
@@ -225,6 +233,7 @@ fn main() {
         app_handle: Arc::new(OnceLock::new()),
         integrity: Arc::new(integrity),
         restricted_mode: Arc::new(std::sync::atomic::AtomicBool::new(restricted)),
+        bearer_token,
     };
 
     // Phase A.6 PR-6 — fleet-observability heartbeat. Writes
@@ -1579,6 +1588,7 @@ mod tests {
             app_handle: Arc::new(std::sync::OnceLock::new()),
             integrity,
             restricted_mode,
+            bearer_token: state::AppState::test_bearer_token(),
         };
 
         let bundle = build_diagnostics_bundle(&state).expect("bundle builds");

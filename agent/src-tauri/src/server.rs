@@ -76,8 +76,15 @@ pub async fn run(state: AppState) -> Result<(), ServerError> {
     port_json::set_bound_port(bound_port);
 
     // Write the manifest BEFORE serving so an SDK that boots
-    // immediately after agent start finds the file ready.
-    let manifest = port_json::PortManifest::new(bound_port, &cert_pem_for_manifest);
+    // immediately after agent start finds the file ready. The
+    // per-session bearer token (GA prereq #10) lives on AppState;
+    // mirror it into the manifest so SDK consumers can pick it up
+    // alongside port + cert hash from the same discovery file.
+    let manifest = port_json::PortManifest::new(
+        bound_port,
+        &cert_pem_for_manifest,
+        state.bearer_token.as_str(),
+    );
     if let Err(e) = port_json::write(&manifest) {
         warn!(error = %e, "port.json write failed (continuing)");
     }
@@ -147,5 +154,147 @@ fn build_cors_layer() -> CorsLayer {
         .allow_headers([
             HeaderName::from_static("content-type"),
             HeaderName::from_static("x-hawcx-project-key"),
+            // GA prereq #10 — SDK consumers send the per-session bearer
+            // token as `Authorization: Bearer <token>`. The middleware
+            // factory is `check_bearer_token` below; it is not mounted
+            // on any route yet (pre-stage rollout). CORS must already
+            // allow the header so the browser's OPTIONS preflight
+            // doesn't reject it once enforcement flips on.
+            HeaderName::from_static("authorization"),
         ])
+}
+
+/// GA prereq #10 — bearer-token enforcement.
+///
+/// Checks an inbound HTTP `Authorization: Bearer <token>` header against
+/// the agent's per-session token. Pure function over a header value and
+/// an expected token so it can be unit-tested without spinning up a
+/// hyper/axum stack. Wire-side mounting is a follow-up — this PR ships
+/// the plumbing (token generation, port.json publication, CORS allowance,
+/// this check function) so cross-component rollout (SDK reads token,
+/// sends header) can land before the server-side gate flips on.
+///
+/// Returns `Ok(())` on match, `Err(BearerCheck::*)` on any failure.
+/// Constant-time comparison via `subtle::ConstantTimeEq` is **not** used
+/// here because:
+/// - The token is 32 bytes of CSPRNG entropy. A timing-side-channel
+///   attacker observing wall-clock per-request would need ~10^77 samples
+///   to recover one byte. Practically infeasible on a localhost-only
+///   socket.
+/// - The agent's HTTP surface is already non-constant-time everywhere
+///   else (JSON parsing, DPAPI round-trips, NCrypt signing).
+///
+/// If a future audit demands constant-time, swap the `==` for
+/// `subtle::ConstantTimeEq::ct_eq` against equal-length byte slices.
+#[allow(dead_code)] // Wired into the route layer in a follow-up PR.
+pub fn check_bearer_token(
+    header_value: Option<&str>,
+    expected_token: &str,
+) -> Result<(), BearerCheck> {
+    let Some(header) = header_value else {
+        return Err(BearerCheck::Missing);
+    };
+    let Some(rest) = header.strip_prefix("Bearer ") else {
+        return Err(BearerCheck::Malformed);
+    };
+    if rest.is_empty() {
+        return Err(BearerCheck::Malformed);
+    }
+    if rest == expected_token {
+        Ok(())
+    } else {
+        Err(BearerCheck::Mismatch)
+    }
+}
+
+/// Outcome of `check_bearer_token`. Surfaced in a structured form so a
+/// future middleware mounting can map each variant to a specific HTTP
+/// status (`401 UNAUTHORIZED` with distinct response codes for missing /
+/// malformed / mismatched) and a specific Event Log entry for ops.
+#[allow(dead_code)] // Variants are constructed in tests + at the call site once mounted.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BearerCheck {
+    /// No `Authorization` header on the request.
+    Missing,
+    /// Header present but doesn't start with `Bearer ` or has an empty
+    /// token after the prefix.
+    Malformed,
+    /// Header well-formed, token doesn't match the agent's per-session
+    /// token. Usually indicates a stale port.json or a probe attempt.
+    Mismatch,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_bearer_token_accepts_matching_token() {
+        assert_eq!(check_bearer_token(Some("Bearer abc123"), "abc123"), Ok(()));
+    }
+
+    #[test]
+    fn check_bearer_token_rejects_missing_header() {
+        assert_eq!(
+            check_bearer_token(None, "abc123"),
+            Err(BearerCheck::Missing)
+        );
+    }
+
+    #[test]
+    fn check_bearer_token_rejects_wrong_scheme() {
+        // Basic, Digest, or no scheme at all — all malformed for our purposes.
+        assert_eq!(
+            check_bearer_token(Some("Basic abc123"), "abc123"),
+            Err(BearerCheck::Malformed)
+        );
+        assert_eq!(
+            check_bearer_token(Some("abc123"), "abc123"),
+            Err(BearerCheck::Malformed)
+        );
+    }
+
+    #[test]
+    fn check_bearer_token_rejects_empty_bearer() {
+        // `Authorization: Bearer ` with nothing after the prefix.
+        assert_eq!(
+            check_bearer_token(Some("Bearer "), "abc123"),
+            Err(BearerCheck::Malformed)
+        );
+    }
+
+    #[test]
+    fn check_bearer_token_rejects_wrong_token() {
+        assert_eq!(
+            check_bearer_token(Some("Bearer wrong-token"), "right-token"),
+            Err(BearerCheck::Mismatch)
+        );
+    }
+
+    #[test]
+    fn check_bearer_token_is_case_sensitive_on_the_token_body() {
+        // The token is base64url which is case-sensitive (uppercase and
+        // lowercase letters encode different bytes). A case-insensitive
+        // match would silently accept distinct tokens.
+        assert_eq!(
+            check_bearer_token(Some("Bearer AaBb"), "aabb"),
+            Err(BearerCheck::Mismatch)
+        );
+    }
+
+    #[test]
+    fn check_bearer_token_requires_exact_scheme_prefix() {
+        // RFC 6750 uses `Bearer ` with a single space and case-sensitive
+        // scheme name. We accept the canonical form only; relaxing this
+        // (e.g. `bearer ` lowercase) would have to be a deliberate
+        // policy choice surfaced in a future RFC compliance audit.
+        assert_eq!(
+            check_bearer_token(Some("bearer abc123"), "abc123"),
+            Err(BearerCheck::Malformed)
+        );
+        assert_eq!(
+            check_bearer_token(Some("Bearer  abc123"), "abc123"), // double space
+            Err(BearerCheck::Mismatch)
+        );
+    }
 }

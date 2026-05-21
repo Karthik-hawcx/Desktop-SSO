@@ -453,6 +453,7 @@ mod tests {
                 app_handle: Arc::new(std::sync::OnceLock::new()),
                 integrity,
                 restricted_mode,
+                bearer_token: AppState::test_bearer_token(),
             },
             tmp,
         )

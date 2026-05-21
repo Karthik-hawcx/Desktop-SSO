@@ -210,7 +210,7 @@ flowchart LR
 
 **Key boundaries:**
 
-- **Loopback only.** Agent binds `127.0.0.1:HAWCX_AGENT_PORT` (default 4443; falls back to an OS-assigned ephemeral port if 4443 is taken on the same machine — see Phase A.6 PR-4 and `port_json.rs`). The chosen port is recorded in `%APPDATA%\Hawcx\agent\port.json` for in-process Tauri-IPC consumers. The loopback bind is the invariant, never `0.0.0.0`. CORS allow-list pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.1 + §8.2.
+- **Loopback only.** Agent binds `127.0.0.1:HAWCX_AGENT_PORT` (default 4443; falls back to an OS-assigned ephemeral port if 4443 is taken on the same machine — see Phase A.6 PR-4 and `port_json.rs`). The chosen port is recorded in `%APPDATA%\Hawcx\agent\port.json` (schema v2: carries `port`, `cert_sha256_hex`, and `bearer_token` — see "Security model at a glance" below) for in-process Tauri-IPC consumers and SDK readers. The loopback bind is the invariant, never `0.0.0.0`. CORS allow-list pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.1 + §8.2.
 - **Hello in the agent process.** The browser never talks to Windows Hello directly. The agent calls `UserConsentVerifier::RequestVerificationAsync` and returns a presence outcome.
 - **UAK never leaves the TPM.** P-256 private key created with NCrypt + `MS_PLATFORM_CRYPTO_PROVIDER`, non-extractable, key-handle re-opened on demand and gated by Hello (`KeyCredentialManager` AES wrap key).
 
@@ -333,7 +333,9 @@ To actually force OTP again: revoke the device server-side via the Hawcx admin c
 | Property | Mechanism |
 |---|---|
 | Loopback bind | `127.0.0.1` only; rejects `0.0.0.0`. Default port 4443; falls back to ephemeral if 4443 is taken (FUS multi-user case), with the chosen port recorded in `%APPDATA%\Hawcx\agent\port.json`. Spec §4.4.1. |
-| CORS allow-list | Pinned to `http://localhost:3000` and `http://127.0.0.1:3000`. Spec §4.4.2. |
+| `port.json` discovery manifest | Schema v2 carries `schema_version: 2`, `port`, `cert_sha256_hex` (TLS cert pin, sanity check only), `bearer_token`, `pid`, `issued_at_ms`. v1 readers ignore `bearer_token` gracefully (forward-compat). Per-Windows-user ACL via `%APPDATA%` inheritance — the token's secrecy boundary is the Windows user account, same as DPAPI / Hello / NCrypt. (GA prereq #10.) |
+| Per-session bearer token | 32-byte CSPRNG (`OsRng`), base64url-encoded, generated once at agent startup, exported via `port.json` v2 for SDK / dashboard consumers to send as `Authorization: Bearer <token>`. **Pre-staged but not yet enforced on routes** — `server::check_bearer_token` exists with full unit coverage; route-mount middleware lands in a follow-up PR once SDK reads + sends the token. Token is process-lifetime (no persistence beyond `port.json`, no rotation mid-process). Threat model: defends against on-host non-Hawcx processes that can talk to loopback but cannot read `%APPDATA%\Hawcx\agent\port.json` (cross-user attackers — different Windows account, no read-ACL). (GA prereq #10.) |
+| CORS allow-list | Pinned to `http://localhost:3000` and `http://127.0.0.1:3000`; `allow_headers` includes `authorization` to pre-stage the bearer-token rollout. Spec §4.4.2. |
 | Self-signed cert | rcgen, 10-year POC validity, manual trust per `DEMO.md`. |
 | UAK at rest | TPM-resident P-256 (NCrypt, MS Platform Crypto Provider). Non-extractable. |
 | UAK use | Gated by Windows Hello via `KeyCredentialManager` AES wrap key. |
