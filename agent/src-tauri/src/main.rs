@@ -181,7 +181,16 @@ fn main() {
     // AppState so /v1/health can surface it, then propagate the
     // policy decision to `restricted_mode`. Hello-gated handlers
     // refuse with 503 INTEGRITY_FAILED when restricted.
-    let integrity = integrity::verify_self();
+    //
+    // GA prereq #9a — apply the thumbprint allowlist on top of the raw
+    // WinVerifyTrust result. Today `EXPECTED_THUMBPRINTS` is empty so
+    // this is a no-op (sees the raw status pass through). Once Phase
+    // A.6 PR-8 lands WTHelper thumbprint extraction AND populates the
+    // allowlist with the EV cert thumbprint(s), this is the gate that
+    // distinguishes "signed by us" from "signed by anyone Authenticode
+    // happens to trust" — see integrity.rs file-header for the full
+    // semantics.
+    let integrity = integrity::verify_self().apply_allowlist(integrity::EXPECTED_THUMBPRINTS);
     let restricted = integrity.enforces_restricted_mode();
     eventlog::emit(
         if restricted {
