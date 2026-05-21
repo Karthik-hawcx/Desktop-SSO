@@ -46,7 +46,10 @@ aes-gcm = "0.10"
 zeroize = { version = "1", features = ["derive"] }
 
 # Phase A.4 — P-256 ECDH for the MockBackend (real backend goes via NCrypt).
-p256 = { version = "0.13", features = ["ecdh", "arithmetic"] }
+# GA prereq #9b — `ecdsa` feature enables ECDSA P-256 verify for the
+# kill-switch advisory channel (advisories.rs); see
+# docs/ADVISORY-KEY-CEREMONY.md §0 for the AWS-KMS-native rationale.
+p256 = { version = "0.13", features = ["ecdh", "arithmetic", "ecdsa"] }
 
 # In-memory wrap-key cache in tpm.rs (Hello dedup).
 once_cell = "1"

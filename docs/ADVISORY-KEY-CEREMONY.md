@@ -163,7 +163,7 @@ cat <<EOF
 EOF
 ```
 
-Test it on the air-gapped machine before relying on it in an incident. The Rust integration test [`agent/src-tauri/tests/advisory_publishing_smoke.rs`](../agent/src-tauri/tests/advisory_publishing_smoke.rs) is the byte-for-byte reference of what the agent will accept; if `sign-advisory.sh` ever drifts from that reference, the test will catch it.
+Test it on the air-gapped machine before relying on it in an incident. The unit tests in [`agent/src-tauri/src/advisories.rs`](../agent/src-tauri/src/advisories.rs) (under `#[cfg(test)] mod tests`) pin the wire-format contract — `rotation_overlap_both_old_and_new_keys_verify`, `signature_from_a_revoked_key_does_not_verify_post_rotation`, and `envelope_is_byte_stable_across_independent_signings` cover the agent-side verifier behavior. End-to-end validation of a `sign-advisory.sh` envelope against the agent's parser is a follow-up — when the dedicated `tests/advisory_publishing_smoke.rs` integration test ships, this paragraph will be swapped to point at it.
 
 ---
 
