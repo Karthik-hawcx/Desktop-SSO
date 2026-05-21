@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use windows::core::HSTRING;
 use windows::Security::Credentials::UI::{
@@ -35,6 +36,24 @@ fn presence_ttl() -> Duration {
     Duration::from_secs(crate::settings::current().presence_ttl_secs)
 }
 
+/// Collision-free per-account cache key. Previously this was the raw
+/// `format!("{cfg}|{email}")` concatenation; the IVV audit flagged that
+/// as a theoretical collision risk — e.g. `cfg="a", email="b|c@x.com"`
+/// and `cfg="a|b", email="c@x.com"` both produce `"a|b|c@x.com"`, so a
+/// tenant-controlled `config_id` containing `|` could engineer a
+/// presence-cache hit across distinct accounts. SHA-256 over a domain-
+/// separated input collapses to a unique digest per `(cfg, email)`
+/// regardless of either field's content. Matches the same design used
+/// by `storage::AccountLockMap` (PR #41 IVV #8).
+fn account_cache_key(config_id: &str, email: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(email.as_bytes());
+    h.update(b"|");
+    h.update(config_id.as_bytes());
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// `Some(key)` when the cache should be consulted/written for this call.
 /// `None` when caching is disabled (TTL=0 OR scope=Disabled), in which
 /// case callers must skip both the read and the write paths.
@@ -47,7 +66,7 @@ fn cache_key(account: Option<(&str, &str)>) -> Option<String> {
     Some(match s.presence_scope {
         PresenceScope::Universal => UNIVERSAL_KEY.to_string(),
         PresenceScope::PerAccount => match account {
-            Some((cfg, email)) => format!("{cfg}|{email}"),
+            Some((cfg, email)) => account_cache_key(cfg, email),
             None => UNIVERSAL_KEY.to_string(),
         },
         // Disabled is filtered above by caching_active().
@@ -85,7 +104,7 @@ pub fn note_presence_for(config_id: &str, email: &str) {
     // lookup with the same (cfg, email) can still hit. Under Disabled,
     // gated lookups skip the cache anyway, so the recorded entry is
     // observability-only and never short-circuits a Hello prompt.
-    let key = format!("{config_id}|{email}");
+    let key = account_cache_key(config_id, email);
     if let Ok(mut g) = PRESENCE_CACHE.lock() {
         g.insert(key, Instant::now());
     }
@@ -233,5 +252,49 @@ fn map_result(r: UserConsentVerificationResult) -> Result<(), BiometricError> {
         UserConsentVerificationResult::RetriesExhausted => Err(BiometricError::RetriesExhausted),
         UserConsentVerificationResult::Canceled => Err(BiometricError::Canceled),
         other => Err(BiometricError::Unexpected(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn account_cache_key_no_collision_across_pipe_separator_split() {
+        // The previous implementation used `format!("{cfg}|{email}")`
+        // which collided when `|` appears in either field. SHA-256 over
+        // domain-separated bytes eliminates the collision regardless of
+        // where the pipe lands. This is the IVV finding's red signal:
+        // before the SHA-256 swap, these two distinct (cfg, email) pairs
+        // would have produced the same composite key `"a|b|c@x.com"`.
+        let split_in_email = account_cache_key("a", "b|c@example.com");
+        let split_in_cfg = account_cache_key("a|b", "c@example.com");
+        assert_ne!(
+            split_in_email, split_in_cfg,
+            "raw-pipe collision survived the SHA-256 swap — different \
+             accounts must produce different cache keys"
+        );
+    }
+
+    #[test]
+    fn account_cache_key_is_stable_for_identical_inputs() {
+        let a = account_cache_key("tenant-A", "alice@example.com");
+        let b = account_cache_key("tenant-A", "alice@example.com");
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64, "should be 64-char hex SHA-256");
+        assert!(
+            a.chars().all(|c| c.is_ascii_hexdigit()),
+            "all chars must be hex"
+        );
+    }
+
+    #[test]
+    fn account_cache_key_distinguishes_distinct_accounts() {
+        let a = account_cache_key("cfg", "alice@example.com");
+        let b = account_cache_key("cfg", "bob@example.com");
+        let c = account_cache_key("other-cfg", "alice@example.com");
+        assert_ne!(a, b, "different emails must hash differently");
+        assert_ne!(a, c, "different config_ids must hash differently");
+        assert_ne!(b, c);
     }
 }

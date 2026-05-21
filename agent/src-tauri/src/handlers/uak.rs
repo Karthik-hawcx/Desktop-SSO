@@ -358,29 +358,33 @@ pub async fn delete_handler(
         ));
     }
 
-    // Pre-check existence so the response carries a useful reason on miss.
-    // Capture the TPM key name (if any) before deletion so we can wipe the
-    // NCrypt-resident UAK after the on-disk record is gone (Phase A.4).
-    // spawn_blocking — load_device_record fires Hello on TpmKeyStore
-    // (the deferred IVV finding "delete fires unexpected Hello" still
-    // applies; not closed here, but at least the prompt doesn't park
-    // a tokio worker). See create_handler for the runtime-starvation
-    // rationale.
-    let key_store = state.key_store.clone();
-    let cfg = req.config_id.clone();
-    let em = req.email.clone();
-    let load_outcome = tokio::task::spawn_blocking(move || key_store.load_device_record(&cfg, &em))
-        .await
-        .map_err(|e| AgentError::Internal(format!("load_device_record join error: {e}")))?;
-    let tpm_name = match load_outcome {
-        Ok(record) => record.tpm_key_handle_name,
-        Err(_) => {
-            return Ok(Json(DeleteResponse {
-                deleted: false,
-                reason: Some("not_found".into()),
-            }));
-        }
-    };
+    // Pre-check existence via the no-Hello probe. Pre-IVV-medium this
+    // path used `load_device_record`, which on `TpmKeyStore` fires
+    // Hello via `tpm::unwrap_blocking_for_storage` — a surprise prompt
+    // on the user's "Forget device" click that the IVV audit flagged
+    // as a MEDIUM. `has_device_record` is a pure `Path::is_file()`
+    // probe (no I/O beyond `stat`) and `read_tpm_key_handle_name`
+    // reads the plaintext `.meta` sidecar on `TpmKeyStore` (also no
+    // Hello). Net: forgetting an account now never fires a biometric
+    // prompt.
+    if !state
+        .key_store
+        .has_device_record(&req.config_id, &req.email)
+    {
+        return Ok(Json(DeleteResponse {
+            deleted: false,
+            reason: Some("not_found".into()),
+        }));
+    }
+    // `read_tpm_key_handle_name` returns `None` for A.3.1 records
+    // (empty `tpm_key_handle_name` field) and for non-existent
+    // records. We've already proven existence above via
+    // `has_device_record`, so `None` here unambiguously means "this
+    // is an A.3.1 record with no NCrypt-resident UAK to wipe."
+    let tpm_name = state
+        .key_store
+        .read_tpm_key_handle_name(&req.config_id, &req.email)
+        .unwrap_or_default();
 
     // spawn_blocking — file I/O is fast, but consistent with the rest
     // of the handler and matches how delete_tpm_key (NCrypt) is wrapped

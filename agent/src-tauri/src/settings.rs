@@ -105,12 +105,48 @@ fn load_from_disk_or_default() -> AgentSettings {
         }
     };
     match serde_json::from_slice::<AgentSettings>(&bytes) {
-        Ok(s) => s,
+        Ok(s) => load_canonicalize(s),
         Err(e) => {
             tracing::warn!(error = %e, "settings: parse failed; using defaults");
             AgentSettings::default()
         }
     }
+}
+
+/// Validation-only variant of `canonicalize` that **clamps** out-of-bound
+/// values instead of returning an error. Used on the load path so a
+/// hand-edited `settings.json` with `presence_ttl_secs: 3601` is silently
+/// clamped to the cap rather than left at 3601 in memory (which would
+/// leave the agent running with a Hello-bypass window larger than the
+/// operator's intended ceiling). The save path keeps the strict
+/// `canonicalize` because a dashboard user typing 3601 has *just* asked
+/// for an out-of-bound value and deserves an explicit error.
+///
+/// Also applies the HKLM admin-policy cap from `MaxPresenceTtlSecs`, same
+/// as the save path — an operator-set policy ceiling must take effect
+/// even if the on-disk `settings.json` was written before the policy
+/// was deployed.
+fn load_canonicalize(mut s: AgentSettings) -> AgentSettings {
+    if s.presence_ttl_secs > MAX_PRESENCE_TTL_SECS {
+        tracing::warn!(
+            on_disk = s.presence_ttl_secs,
+            cap = MAX_PRESENCE_TTL_SECS,
+            "settings: clamping out-of-bound presence_ttl_secs at load time"
+        );
+        s.presence_ttl_secs = MAX_PRESENCE_TTL_SECS;
+    }
+    if let Some(cap) = crate::admin_policy::max_presence_ttl_secs() {
+        let cap = cap as u64;
+        if s.presence_ttl_secs > cap {
+            tracing::info!(
+                on_disk = s.presence_ttl_secs,
+                cap,
+                "settings: clamping presence_ttl_secs to admin-imposed cap at load time"
+            );
+            s.presence_ttl_secs = cap;
+        }
+    }
+    s
 }
 
 /// Force initialization at startup so a parse failure logs early (Lazy is
@@ -230,6 +266,53 @@ mod tests {
             presence_scope: PresenceScope::PerAccount,
         };
         assert!(matches!(canonicalize(s), Err(SettingsError::Validation(_))));
+    }
+
+    #[test]
+    fn load_clamps_hand_edited_above_cap_ttl_to_max() {
+        // A hand-edited settings.json with `presence_ttl_secs: 3601` should
+        // be clamped at load time, not accepted verbatim. Pre-fix,
+        // `load_from_disk_or_default` returned the parsed struct as-is —
+        // only the save-path's `canonicalize` enforced the cap, leaving
+        // the running agent with an out-of-bound TTL until the next
+        // dashboard save round-tripped through canonicalize. IVV-audit
+        // MEDIUM: the operator's expectation that the cap is enforced
+        // is undercut.
+        //
+        // The expected post-clamp value is `min(MAX_PRESENCE_TTL_SECS,
+        // HKLM MaxPresenceTtlSecs)` — `load_canonicalize` applies both
+        // ceilings. On a fresh dev / CI box the HKLM key isn't set so
+        // `admin_policy::max_presence_ttl_secs()` returns None and the
+        // expected value is `MAX_PRESENCE_TTL_SECS`. On a machine where
+        // the MSI was installed for local testing the HKLM cap may be
+        // below 3600; this test must remain deterministic across both
+        // environments by computing the expected value from the same
+        // policy lookup `load_canonicalize` does, rather than hardcoding
+        // `MAX_PRESENCE_TTL_SECS`.
+        let parsed: AgentSettings =
+            serde_json::from_slice(br#"{"presence_ttl_secs": 3601}"#).expect("parse");
+        // Pre-fix: parsed.presence_ttl_secs == 3601 (out of bounds, no clamp).
+        // Post-fix: load_canonicalize clamps to the cap.
+        let canonical = load_canonicalize(parsed);
+        let admin_cap = crate::admin_policy::max_presence_ttl_secs()
+            .map(|c| c as u64)
+            .unwrap_or(u64::MAX);
+        let expected = std::cmp::min(MAX_PRESENCE_TTL_SECS, admin_cap);
+        assert_eq!(
+            canonical.presence_ttl_secs, expected,
+            "loaded TTL must be clamped to min(MAX_PRESENCE_TTL_SECS, HKLM cap) = {expected}"
+        );
+        assert!(canonical.presence_ttl_secs <= MAX_PRESENCE_TTL_SECS);
+    }
+
+    #[test]
+    fn load_canonicalize_passes_in_bound_values_unchanged() {
+        let s = AgentSettings {
+            presence_ttl_secs: 120,
+            presence_scope: PresenceScope::PerAccount,
+        };
+        let out = load_canonicalize(s.clone());
+        assert_eq!(out, s, "in-bound values must be left alone");
     }
 
     #[test]

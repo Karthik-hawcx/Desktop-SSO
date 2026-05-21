@@ -180,6 +180,26 @@ pub trait KeyStore: Send + Sync {
         self.read_replay_tuple(config_id, email).is_some()
     }
 
+    /// Read the `tpm_key_handle_name` for this `(config_id, email)` *without
+    /// firing Hello*. Returns `Some(name)` for A.4 records whose `.meta`
+    /// sidecar carries a non-empty TPM key handle; returns `None` for
+    /// non-existent records and for A.3.1 records (which have no TPM-resident
+    /// UAK and no name to wipe). `/v1/uak_delete` uses this to learn whether
+    /// it should follow up with a `delete_tpm_key` call without the
+    /// Hello-prompt-on-delete UX surprise the audit (IVV finding) flagged.
+    /// The default impl loads the full DeviceRecord — fine for
+    /// `DpapiKeyStore` (DPAPI decrypt is silent, never fires Hello).
+    /// `TpmKeyStore` overrides to read `.meta` directly, side-stepping the
+    /// Hello-firing unwrap of `.dev`.
+    fn read_tpm_key_handle_name(&self, config_id: &str, email: &str) -> Option<String> {
+        let record = self.load_device_record(config_id, email).ok()?;
+        if record.tpm_key_handle_name.is_empty() {
+            None
+        } else {
+            Some(record.tpm_key_handle_name)
+        }
+    }
+
     /// List every enrolled account on disk for this Windows user. Used by the
     /// browser-side account picker (the "Sign in with Hawcx" multi-account
     /// flow). Returns empty Vec if no accounts are enrolled.
@@ -642,6 +662,30 @@ impl KeyStore for TpmKeyStore {
         // read_replay_tuple (which parses); this override avoids the parse
         // I/O on the existence-probe path.
         self.meta_path(config_id, email).is_file()
+    }
+
+    fn read_tpm_key_handle_name(&self, config_id: &str, email: &str) -> Option<String> {
+        // Read the plaintext .meta sidecar directly — no Hello, no
+        // wrap-key derive. The default impl in the trait calls
+        // load_device_record, which on TpmKeyStore fires Hello via
+        // unwrap_blocking_for_storage; the audit's MEDIUM finding on
+        // `delete_handler` was that the delete path fired an
+        // unexpected Hello prompt because it went through
+        // load_device_record to capture this same field. The override
+        // bypasses that prompt by reading the field straight off the
+        // plaintext sidecar (the same field already surfaced to the
+        // picker via list_accounts without Hello).
+        let lock = self.account_locks.lock_for(config_id, email);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+
+        let path = self.meta_path(config_id, email);
+        let bytes = std::fs::read(&path).ok()?;
+        let meta: DeviceRecordMeta = serde_json::from_slice(&bytes).ok()?;
+        if meta.tpm_key_handle_name.is_empty() {
+            None
+        } else {
+            Some(meta.tpm_key_handle_name)
+        }
     }
 
     fn is_hello_gated(&self) -> bool {
@@ -1191,6 +1235,52 @@ mod tests {
         store
             .delete_device_record(config_id, email)
             .expect("delete");
+    }
+
+    #[test]
+    fn read_tpm_key_handle_name_returns_some_when_field_is_set() {
+        // A.4 records carry a non-empty `tpm_key_handle_name`. delete_handler
+        // (handlers/uak.rs) reads this field to know which NCrypt key to
+        // wipe after the on-disk record is deleted. Pre-IVV-medium fix, the
+        // handler called `load_device_record` for this — firing Hello on
+        // TpmKeyStore. The new no-Hello path goes through this trait method
+        // instead; the default impl (on DpapiKeyStore) decrypts via DPAPI
+        // (silent — no Hello), the TpmKeyStore override reads the plaintext
+        // .meta sidecar (also no Hello).
+        let (store, _tmp) = temp_store();
+        let mut record = fresh_uak_record("cfg-A", "alice@example.com");
+        record.tpm_key_handle_name = "Hawcx:abc123".into();
+        store
+            .save_device_record("cfg-A", "alice@example.com", &record)
+            .unwrap();
+
+        let name = store.read_tpm_key_handle_name("cfg-A", "alice@example.com");
+        assert_eq!(name.as_deref(), Some("Hawcx:abc123"));
+    }
+
+    #[test]
+    fn read_tpm_key_handle_name_returns_none_for_a3_1_record() {
+        // A.3.1 records (the ones legacy /v1/uak_create produces) have an
+        // empty `tpm_key_handle_name` because they don't carry an
+        // NCrypt-resident UAK. delete_handler must NOT then attempt to wipe
+        // a TPM key — `read_tpm_key_handle_name` returning None signals
+        // exactly that. (`fresh_uak_record` leaves the field empty.)
+        let (store, _tmp) = temp_store();
+        let record = fresh_uak_record("cfg-A", "alice@example.com");
+        assert!(record.tpm_key_handle_name.is_empty());
+        store
+            .save_device_record("cfg-A", "alice@example.com", &record)
+            .unwrap();
+
+        let name = store.read_tpm_key_handle_name("cfg-A", "alice@example.com");
+        assert_eq!(name, None);
+    }
+
+    #[test]
+    fn read_tpm_key_handle_name_returns_none_for_missing_record() {
+        let (store, _tmp) = temp_store();
+        let name = store.read_tpm_key_handle_name("cfg-A", "ghost@example.com");
+        assert_eq!(name, None);
     }
 
     #[test]
