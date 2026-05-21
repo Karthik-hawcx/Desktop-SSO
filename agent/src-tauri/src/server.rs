@@ -26,6 +26,14 @@ pub enum ServerError {
 
     #[error("server bind / serve failed: {0}")]
     Serve(#[from] std::io::Error),
+
+    /// Server task panicked or was cancelled — synthesized at the spawn
+    /// boundary in `main.rs` by joining the inner tokio task and
+    /// coercing any `JoinError` into this variant. Reaches
+    /// `handle_server_termination` so the supervisor-respawn path
+    /// fires on panic too, not just on returned `Err`.
+    #[error("server task ended unexpectedly: {0}")]
+    Panicked(String),
 }
 
 const ALLOWED_ORIGINS: &[&str] = &["http://localhost:3000", "http://127.0.0.1:3000"];

@@ -308,9 +308,28 @@ fn main() {
 
             let state_for_server = app_state.clone();
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = server::run(state_for_server).await {
-                    error!(error = ?e, "Localhost HTTPS server terminated with error");
-                }
+                // PR #46 review fix: inner `tokio::spawn` captures
+                // panics into `JoinHandle::Err`. Without this, a panic
+                // in axum middleware or any handler (an unwrap, an
+                // `expect`, an arithmetic overflow in debug) would
+                // unwind the outer future and leave `handle_server_
+                // termination` un-called — the global panic hook
+                // would still emit Event 1000, but `process::exit(1)`
+                // would never fire and the tray would stay alive with
+                // no HTTP surface.
+                let join = tokio::spawn(server::run(state_for_server)).await;
+                let result = coerce_server_join_result(join);
+                // PR #46 review fix: call `std::process::exit(1)` not
+                // `AppHandle::exit(1)`. The latter routes through
+                // Tauri's `RunEvent::ExitRequested` handler which,
+                // for any non-`None` code, emits `EventId::
+                // AgentShutdown` (Event 1002). The SIEM crash-loop
+                // invariant documented at that block requires Event
+                // 1002's *absence* between two 1001s to detect a
+                // crash. A degraded server-termination respawn must
+                // exit *without* emitting 1002; `process::exit` skips
+                // the Tauri event loop entirely.
+                handle_server_termination(result, eventlog::emit, |code| std::process::exit(code));
             });
 
             Ok(())
@@ -350,23 +369,191 @@ fn main() {
         });
 }
 
-/// Path to the agent's text log under `%LOCALAPPDATA%\Hawcx\agent\logs\`.
-/// Returns `None` if the path can't be resolved (no `LOCALAPPDATA` env, etc.) —
-/// in that case the agent still runs, just without a file appender.
+/// Coerce a `tokio::spawn(server::run(...)).await` result into a
+/// `Result<(), server::ServerError>` so the panic / cancellation
+/// paths reach `handle_server_termination` rather than silently
+/// aborting the spawned future. PR #46 review fix — without this
+/// helper, a panic inside `server::run` or anything it awaits would
+/// only fire the global panic hook (Event 1000) and never call
+/// `process::exit(1)`, leaving the tray alive with no HTTP surface.
+fn coerce_server_join_result(
+    join: Result<Result<(), server::ServerError>, tokio::task::JoinError>,
+) -> Result<(), server::ServerError> {
+    match join {
+        Ok(inner) => inner,
+        Err(join_err) if join_err.is_panic() => {
+            let payload = join_err.into_panic();
+            // Panic payloads are commonly `String` or `&'static str`;
+            // fall back to a debug placeholder for anything else so
+            // the supervisor signal still carries a sentinel.
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| {
+                    payload
+                        .downcast_ref::<&'static str>()
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "<non-string panic payload>".to_string());
+            Err(server::ServerError::Panicked(format!(
+                "server task panicked: {msg}"
+            )))
+        }
+        Err(join_err) => Err(server::ServerError::Panicked(format!(
+            "server task cancelled or aborted: {join_err}"
+        ))),
+    }
+}
+
+/// React to the localhost HTTPS server task ending. Both `Ok` and
+/// `Err` returns from `server::run` are unexpected: `axum_server::
+/// serve(...).await` should loop forever until the process exits.
+/// Any return path means the tray is alive with no HTTP surface,
+/// which is degraded enough to warrant a supervisor respawn.
 ///
-/// The file is single + non-rotating (`tracing_appender::rolling::never`).
-/// The tray's "Open log file" entry handles `None` by opening the
-/// nearest existing logs directory; if the file itself doesn't exist
-/// yet it surfaces a "no log yet" notification rather than mkdir'ing
-/// over the path.
-pub(crate) fn agent_log_path() -> Option<std::path::PathBuf> {
+/// IVV resilience finding (PR #46): the previous handler swallowed
+/// `Err(e)` to a `tracing::error!` call and silently dropped `Ok`,
+/// leaving the tray icon visible while every SDK call timed out. The
+/// fix is to emit Event ID 1000 (`AgentPanic`) — the same trigger the
+/// Scheduled Task watches — and then exit non-zero so the supervisor
+/// can relaunch a fresh process with a fresh server.
+///
+/// `emit_event` and `exit_process` are injected so the unit tests can
+/// assert behavior without spawning Tauri or touching the real Event
+/// Log. Production wiring lives at the `tauri::async_runtime::spawn`
+/// call site in `main()`.
+fn handle_server_termination<E, X>(
+    result: Result<(), server::ServerError>,
+    emit_event: E,
+    exit_process: X,
+) where
+    E: FnOnce(eventlog::EventId, eventlog::EventSeverity, String),
+    X: FnOnce(i32),
+{
+    let body = match result {
+        Ok(()) => "server::run returned Ok unexpectedly; the serve loop \
+                   is supposed to run until process exit"
+            .to_string(),
+        Err(e) => format!("server::run terminated with error: {e}"),
+    };
+    error!(
+        message = %body,
+        "Localhost HTTPS server terminated; signaling exit so the \
+         Scheduled Task supervisor respawns a fresh agent"
+    );
+    emit_event(
+        eventlog::EventId::AgentPanic,
+        eventlog::EventSeverity::Critical,
+        body,
+    );
+    exit_process(1);
+}
+
+/// The directory the agent writes log files into:
+/// `%LOCALAPPDATA%\Hawcx\agent\logs\`. Returned separately from the
+/// per-day file name so callers that need either piece can pick what
+/// they actually want without re-implementing the join.
+pub(crate) fn agent_log_dir() -> Option<std::path::PathBuf> {
     Some(
         dirs::data_local_dir()?
             .join("Hawcx")
             .join("agent")
-            .join("logs")
-            .join("agent.log"),
+            .join("logs"),
     )
+}
+
+/// Static prefix for daily-rotated log files. The `tracing_appender::
+/// rolling::daily` appender appends `.YYYY-MM-DD` to this prefix at
+/// write time, so on disk the files are named `agent.log.2026-05-21`.
+pub(crate) const AGENT_LOG_PREFIX: &str = "agent.log";
+
+/// Path to the agent's current text log under `%LOCALAPPDATA%\Hawcx\
+/// agent\logs\`. Returns `None` only if `%LOCALAPPDATA%` can't be
+/// resolved (no env var, locked-down profile) — once the dir is
+/// resolvable, this function always returns `Some`, even when no
+/// log file has been written yet. The "no file yet" case returns
+/// the legacy static path so the tray's "Open log file" surface can
+/// still emit a sensible "no log yet" notification rather than
+/// receiving a `None` and short-circuiting into the dir-fallback.
+///
+/// Fix #3 (IVV resilience): files are now rotated daily via
+/// `tracing_appender::rolling::daily`, so the live file is named
+/// `agent.log.YYYY-MM-DD` rather than the legacy static `agent.log`.
+/// This function scans the log dir for the lexically-largest dated
+/// suffix (date-wise newest) and returns that path. Legacy hosts
+/// with only the static `agent.log` left over from pre-rotation
+/// builds fall back to it — a one-time bridge until the first daily
+/// rotation kicks in.
+///
+/// The tray's "Open log file" entry handles `None` by opening the
+/// nearest existing logs directory; if no file exists yet it surfaces
+/// a "no log yet" notification rather than mkdir'ing over the path.
+pub(crate) fn agent_log_path() -> Option<std::path::PathBuf> {
+    let dir = agent_log_dir()?;
+    if let Some(latest) = find_latest_log_file(&dir, AGENT_LOG_PREFIX) {
+        return Some(latest);
+    }
+    // Bridge for in-place upgrades: agents that ran the pre-rotation
+    // build have a static `agent.log` sitting in the dir. Surface it
+    // until the next daily rotation lands.
+    let legacy = dir.join(AGENT_LOG_PREFIX);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    // Pre-first-write: return the legacy path so the tray's "Open
+    // log file" handler can still report a sensible "no log yet" — a
+    // None here would short-circuit the dir-fallback in that handler.
+    Some(legacy)
+}
+
+/// Scan a directory for files named `{prefix}.{date}` and return the
+/// path with the lexically-largest date suffix. Because the appender
+/// uses ISO-8601 `YYYY-MM-DD` strings, lexical order matches calendar
+/// order. Returns `None` when the directory doesn't exist, can't be
+/// read, or contains no matching files. Pure-data design so the
+/// behavior can be unit-tested without spawning `tracing_appender`.
+pub(crate) fn find_latest_log_file(
+    dir: &std::path::Path,
+    prefix: &str,
+) -> Option<std::path::PathBuf> {
+    let read = std::fs::read_dir(dir).ok()?;
+    let suffix_prefix = format!("{prefix}.");
+    let mut best: Option<(String, std::path::PathBuf)> = None;
+    for entry in read.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(date_part) = name.strip_prefix(&suffix_prefix) else {
+            continue;
+        };
+        // Guard against `agent.log.tmp` or similar non-date suffixes.
+        if !is_iso_date(date_part) {
+            continue;
+        }
+        let candidate = (date_part.to_string(), path);
+        best = Some(match best {
+            Some((best_date, best_path)) if best_date >= candidate.0 => (best_date, best_path),
+            _ => candidate,
+        });
+    }
+    best.map(|(_, p)| p)
+}
+
+/// `YYYY-MM-DD` shape gate. Doesn't validate calendar correctness — a
+/// `2026-13-99` would still pass — because the appender controls the
+/// naming and we only need to keep stray `.tmp` / `.bak` suffixes out
+/// of the candidate set. Calendar-correctness is the appender's job.
+fn is_iso_date(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 {
+        return false;
+    }
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[..4].iter().all(|b| b.is_ascii_digit())
+        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
+        && bytes[8..].iter().all(|b| b.is_ascii_digit())
 }
 
 /// Holds the non-blocking file-appender's worker guard for the lifetime
@@ -380,11 +567,14 @@ fn init_tracing() {
     let level = std::env::var("HAWCX_AGENT_LOG_LEVEL").unwrap_or_else(|_| "info".to_string());
     let filter = EnvFilter::try_new(&level).unwrap_or_else(|_| EnvFilter::new("info"));
 
-    // Tee tracing to both stdout (developer terminal) and a single file
-    // under %LOCALAPPDATA%\Hawcx\agent\logs\agent.log (so the tray's
-    // "Open log file" entry has something to show). If the directory
-    // can't be created or the file can't be opened, log only to stdout
-    // — never block startup on a cosmetic logging path.
+    // Tee tracing to both stdout (developer terminal) and a daily-
+    // rotated file under %LOCALAPPDATA%\Hawcx\agent\logs\, named
+    // agent.log.YYYY-MM-DD per `tracing_appender::rolling::daily`
+    // (so the tray's "Open log file" entry has something to show).
+    // `agent_log_path()` resolves the *current* day's file via
+    // `find_latest_log_file`. If the directory can't be created or
+    // the file can't be opened, log only to stdout — never block
+    // startup on a cosmetic logging path.
     //
     // **Format split**: the file layer emits structured JSON (one event
     // per line) for SIEM ingest (Splunk / Sentinel / QRadar Forwarder)
@@ -393,15 +583,16 @@ fn init_tracing() {
     // still gets human-readable output to scan. IVV finding #7
     // remediation — pairs with the `email_hash =` substitution at every
     // handler call site that previously logged `email = %req.email`.
-    let file_layer = agent_log_path().and_then(|path| {
-        let parent = path.parent()?;
-        std::fs::create_dir_all(parent).ok()?;
-        // tracing-appender's `rolling::never` reuses one file forever
-        // (no daily/hourly rotation). Rotation is a follow-up if the
-        // file ever grows noisy.
-        let dir = parent.to_path_buf();
-        let filename = path.file_name()?.to_str()?.to_string();
-        let appender = tracing_appender::rolling::never(dir, filename);
+    let file_layer = agent_log_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        // Fix #3 (IVV resilience): daily rotation. The previous
+        // `rolling::never` reused one file forever; a long-running
+        // agent could grow `agent.log` to hundreds of MB before
+        // anyone noticed. `rolling::daily` produces one file per
+        // calendar day named `{prefix}.YYYY-MM-DD`. Trimming /
+        // retention is a follow-up — for now disk fills more slowly
+        // and inventory queries can target one day's bucket.
+        let appender = tracing_appender::rolling::daily(dir, AGENT_LOG_PREFIX);
         let (writer, guard) = tracing_appender::non_blocking(appender);
         let _ = LOG_GUARD.set(guard);
         Some(
@@ -1416,5 +1607,191 @@ mod tests {
 
         // Sanity: bundle includes the agent version.
         assert!(bundle.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    /// Fix #2 (IVV resilience): a panic or unexpected return from
+    /// `server::run` used to leave the tray icon alive with no HTTP
+    /// surface — the localhost server thread exited but the Tauri
+    /// process kept running silently. Dashboard pings, SDK requests,
+    /// and `/v1/health` all timed out with no visible failure mode.
+    /// `handle_server_termination` makes that path observable
+    /// (Critical eventlog entry) and recoverable (process exit so the
+    /// Scheduled Task supervisor's EventTrigger respawns the agent).
+    #[test]
+    fn handle_server_termination_emits_critical_event_and_exits_on_err() {
+        use std::sync::{Arc, Mutex};
+
+        let events = Arc::new(Mutex::new(Vec::<(
+            eventlog::EventId,
+            eventlog::EventSeverity,
+            String,
+        )>::new()));
+        let exits = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let events_clone = events.clone();
+        let exits_clone = exits.clone();
+
+        let err: Result<(), server::ServerError> = Err(server::ServerError::RustlsConfig(
+            std::io::Error::other("synthetic test failure"),
+        ));
+        handle_server_termination(
+            err,
+            move |id, sev, body| events_clone.lock().unwrap().push((id, sev, body)),
+            move |code| exits_clone.lock().unwrap().push(code),
+        );
+
+        let log = events.lock().unwrap();
+        assert_eq!(log.len(), 1, "expected exactly one event emitted");
+        let (id, sev, body) = &log[0];
+        assert!(
+            matches!(id, eventlog::EventId::AgentPanic),
+            "want AgentPanic so the Scheduled Task EventTrigger on Event 1000 \
+             picks the signal up; got {id:?}"
+        );
+        assert!(
+            matches!(sev, eventlog::EventSeverity::Critical),
+            "must be Critical, got {sev:?}"
+        );
+        assert!(
+            body.contains("synthetic test failure"),
+            "body must surface the inner error for SIEM triage: {body}"
+        );
+
+        assert_eq!(*exits.lock().unwrap(), vec![1]);
+    }
+
+    /// Fix #3 (IVV resilience): `agent.log` was opened with
+    /// `tracing_appender::rolling::never` which means a single file
+    /// grew forever. On busy agents (heartbeat ticks, dashboard
+    /// pings, presence-cache events) the file could reach hundreds of
+    /// MB before anyone noticed. Daily rotation caps each day's file
+    /// to a 24-hour bucket; `find_latest_log_file` is the discovery
+    /// helper `agent_log_path()` uses to resolve "where is today's
+    /// log" — necessary because the daily appender names files
+    /// `agent.log.YYYY-MM-DD`, not the static `agent.log`.
+    #[test]
+    fn find_latest_log_file_picks_newest_dated_suffix() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agent.log.2026-05-19"), b"old").unwrap();
+        std::fs::write(dir.path().join("agent.log.2026-05-21"), b"new").unwrap();
+        std::fs::write(dir.path().join("agent.log.2026-05-20"), b"middle").unwrap();
+        std::fs::write(dir.path().join("unrelated.log"), b"ignore").unwrap();
+
+        let latest = find_latest_log_file(dir.path(), "agent.log");
+        assert_eq!(
+            latest
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("agent.log.2026-05-21"),
+            "expected the lexically-largest dated suffix; got {latest:?}"
+        );
+    }
+
+    #[test]
+    fn find_latest_log_file_returns_none_when_dir_missing_or_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Empty dir → None.
+        assert!(find_latest_log_file(dir.path(), "agent.log").is_none());
+        // Files that don't match the prefix → None.
+        std::fs::write(dir.path().join("other.log"), b"x").unwrap();
+        std::fs::write(dir.path().join("agent.log"), b"x").unwrap();
+        assert!(
+            find_latest_log_file(dir.path(), "agent.log").is_none(),
+            "files without a dotted-date suffix must not be considered candidates"
+        );
+    }
+
+    #[test]
+    fn find_latest_log_file_handles_nonexistent_directory() {
+        // Pre-first-write the appender hasn't created the dir yet.
+        // The discovery helper must return None gracefully rather
+        // than panicking on the read_dir error.
+        let missing = std::path::PathBuf::from(r"C:\does\not\exist\hawcx-test-xyzzy");
+        assert!(find_latest_log_file(&missing, "agent.log").is_none());
+    }
+
+    /// PR #46 fix-up: a panic *inside* `server::run` (or anything it
+    /// awaits — axum middleware, an unwrap in a handler, TLS init)
+    /// must reach `handle_server_termination` so the supervisor-respawn
+    /// path fires. Pre-fix, the panic aborted the spawned future and
+    /// `let result = ...` was never bound — `handle_server_termination`
+    /// never ran, only the global panic hook emitted an event and the
+    /// tray sat alive with no HTTP surface. Fix wraps the inner future
+    /// in `tokio::spawn(...)`, joins, and coerces any `JoinError` into
+    /// `ServerError::Panicked(...)` via `coerce_server_join_result`.
+    #[tokio::test]
+    async fn coerce_server_join_result_panicked_inner_becomes_panicked_variant() {
+        let join = tokio::spawn(async {
+            panic!("synthetic-panic-zyxw-99");
+            #[allow(unreachable_code)]
+            Ok::<(), server::ServerError>(())
+        })
+        .await;
+
+        let coerced = coerce_server_join_result(join);
+        match coerced {
+            Err(server::ServerError::Panicked(msg)) => {
+                assert!(
+                    msg.contains("synthetic-panic-zyxw-99"),
+                    "expected the inner panic payload to surface, got: {msg}"
+                );
+            }
+            other => panic!("expected Panicked variant, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn coerce_server_join_result_passes_inner_ok_through() {
+        let join = tokio::spawn(async { Ok::<(), server::ServerError>(()) }).await;
+        assert!(matches!(coerce_server_join_result(join), Ok(())));
+    }
+
+    #[tokio::test]
+    async fn coerce_server_join_result_passes_inner_err_through() {
+        // A non-panic Err from `server::run` (e.g. a TLS init failure)
+        // must pass through unchanged so `handle_server_termination`
+        // can surface the original error string to the Event Log.
+        let join = tokio::spawn(async {
+            Err::<(), server::ServerError>(server::ServerError::RustlsConfig(
+                std::io::Error::other("synthetic rustls error"),
+            ))
+        })
+        .await;
+
+        match coerce_server_join_result(join) {
+            Err(server::ServerError::RustlsConfig(io_err)) => {
+                assert!(io_err.to_string().contains("synthetic rustls error"));
+            }
+            other => panic!("expected RustlsConfig passthrough, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handle_server_termination_also_emits_and_exits_on_unexpected_ok() {
+        // `server::run` is supposed to loop forever via `axum_server::
+        // serve(...).await` — an Ok return means the serve future
+        // completed cleanly, which never happens under normal
+        // operation. Treat that path as degraded state too so the
+        // supervisor respawns. Otherwise the tray sits alive with no
+        // HTTP surface and the user only notices when a dashboard
+        // ping times out.
+        use std::sync::{Arc, Mutex};
+        let events = Arc::new(Mutex::new(Vec::<(
+            eventlog::EventId,
+            eventlog::EventSeverity,
+            String,
+        )>::new()));
+        let exits = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let events_clone = events.clone();
+        let exits_clone = exits.clone();
+
+        handle_server_termination(
+            Ok(()),
+            move |id, sev, body| events_clone.lock().unwrap().push((id, sev, body)),
+            move |code| exits_clone.lock().unwrap().push(code),
+        );
+
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(*exits.lock().unwrap(), vec![1]);
     }
 }

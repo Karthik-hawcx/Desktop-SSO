@@ -162,7 +162,33 @@ pub enum BiometricError {
     WinRt(#[from] windows::core::Error),
     #[error("blocking task join error")]
     Join,
+    #[error("Windows Hello did not respond within the configured timeout")]
+    Timeout,
 }
+
+/// Hard cap on how long any single Hello dialog can park the
+/// spawn_blocking thread. IVV resilience finding: WinRT's
+/// `RequestVerificationAsync(...).get()` is a synchronous wait on an
+/// async operation with no built-in timeout — a wedged sensor, a screen
+/// that disconnected mid-prompt, or a deadlocked CredentialUI process
+/// would otherwise hold the blocking thread forever and slowly drain
+/// the tokio blocking pool one stuck request at a time.
+///
+/// 120s is generous enough that a human can still complete a Hello
+/// gesture (Windows shows the prompt for as long as the user lets it
+/// linger), but short enough that a wedged sensor on an unattended
+/// desktop releases its blocking-thread slot before the heartbeat
+/// notices anything odd.
+///
+/// **Note on the orphan thread:** `tokio::time::timeout` cancels our
+/// *await*; it does not unwind the underlying `spawn_blocking` worker.
+/// The WinRT future continues running on a parked OS thread until the
+/// sensor either completes or the process exits. We accept this leak
+/// because it only materializes when Hello is actually wedged (a rare,
+/// already-degraded state) and the alternative — `UserConsentVerifier::
+/// RequestVerificationAsync` doesn't expose a Cancel API — would
+/// require swapping to a different WinRT surface entirely.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Trigger a Windows Hello prompt and resolve when the user responds.
 /// Universal (no account context) variant — uses the `__universal__`
@@ -207,9 +233,7 @@ async fn verify_user_presence_inner(
     }
 
     let reason = reason.to_string();
-    let outcome = tokio::task::spawn_blocking(move || verify_blocking(&reason))
-        .await
-        .map_err(|_| BiometricError::Join)?;
+    let outcome = run_blocking_with_timeout(HELLO_TIMEOUT, move || verify_blocking(&reason)).await;
 
     if outcome.is_ok() {
         if let Some(k) = key {
@@ -219,6 +243,35 @@ async fn verify_user_presence_inner(
         }
     }
     outcome
+}
+
+/// Run a blocking biometric op with a hard wall-clock cap. Returns
+/// `BiometricError::Timeout` when the budget elapses; otherwise the
+/// closure's own `Result` is propagated unchanged. Extracted so the
+/// timeout behavior can be tested without driving a real Hello prompt.
+async fn run_blocking_with_timeout<F>(timeout: Duration, f: F) -> Result<(), BiometricError>
+where
+    F: FnOnce() -> Result<(), BiometricError> + Send + 'static,
+{
+    let join = tokio::task::spawn_blocking(f);
+    match tokio::time::timeout(timeout, join).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(join_err)) => {
+            // Inner panic or cancellation. Treat as Join (same as the
+            // pre-fix path) so callers don't need a new error case for
+            // an event that's already covered.
+            tracing::warn!(error = %join_err, "biometric: spawn_blocking join failed");
+            Err(BiometricError::Join)
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                timeout_secs = timeout.as_secs(),
+                "biometric: Hello did not respond within timeout; \
+                 orphaning blocking thread and returning Timeout"
+            );
+            Err(BiometricError::Timeout)
+        }
+    }
 }
 
 fn verify_blocking(reason: &str) -> Result<(), BiometricError> {
@@ -296,5 +349,63 @@ mod tests {
         assert_ne!(a, b, "different emails must hash differently");
         assert_ne!(a, c, "different config_ids must hash differently");
         assert_ne!(b, c);
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_timeout_returns_timeout_variant_when_exceeded() {
+        // IVV resilience finding: `RequestVerificationAsync(...).get()` has
+        // no timeout. A wedged Hello sensor or disconnected screen would
+        // park the spawn_blocking thread indefinitely and exhaust the
+        // tokio blocking-thread pool one stuck request at a time.
+        // `run_blocking_with_timeout` bounds the wait — the orphaned
+        // thread is a leak only when Hello actually wedges, but the
+        // request returns fast and the runtime stays serving.
+        //
+        // Red: pre-fix, `BiometricError::Timeout` does not exist and the
+        // helper has not been extracted; this test fails to compile.
+        // Green: after the fix it returns `Err(Timeout)` within the budget.
+        let start = std::time::Instant::now();
+        let result = run_blocking_with_timeout(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(())
+        })
+        .await;
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(result, Err(BiometricError::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        // The wrapper must return promptly — well under the closure's
+        // 500ms sleep. 200ms gives generous CI headroom while still
+        // proving we didn't wait on the orphan.
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "timeout was supposed to fire fast, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_timeout_returns_ok_when_closure_finishes_in_budget() {
+        // Symmetric green test: a closure that returns quickly under the
+        // budget propagates its Ok result. This proves the timeout
+        // wrapper is transparent on the happy path.
+        let result = run_blocking_with_timeout(Duration::from_secs(5), || Ok(())).await;
+        assert!(result.is_ok(), "expected Ok, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn run_blocking_with_timeout_propagates_closure_error() {
+        // The closure's BiometricError must reach the caller unchanged
+        // when the closure returns in time. Otherwise the timeout
+        // wrapper would swallow real Hello errors (Canceled, NoDevice,
+        // etc.) and report Timeout for everything, which would mask
+        // genuine failures behind a misleading variant.
+        let result =
+            run_blocking_with_timeout(Duration::from_secs(5), || Err(BiometricError::Canceled))
+                .await;
+        assert!(
+            matches!(result, Err(BiometricError::Canceled)),
+            "expected Canceled passed through, got {result:?}"
+        );
     }
 }
