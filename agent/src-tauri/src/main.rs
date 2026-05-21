@@ -86,6 +86,21 @@ fn main() {
 
     init_tracing();
 
+    // PR #47 (IVV resource-leak): trim daily-rotated log files older
+    // than AGENT_LOG_RETENTION_DAYS. Best-effort housekeeping on
+    // every startup; failures are logged at warn level and never
+    // block boot. Synchronous fine — scanning the dir + a few
+    // remove_file calls is microseconds, and tokio's runtime isn't
+    // up yet at this point in main().
+    if let Some(dir) = agent_log_dir() {
+        prune_old_log_files(
+            &dir,
+            AGENT_LOG_PREFIX,
+            AGENT_LOG_RETENTION_DAYS,
+            time::OffsetDateTime::now_utc(),
+        );
+    }
+
     // Load persisted settings from disk before any consumer (biometric,
     // /v1/health) reads them. Lazy::new would otherwise defer the parse
     // to the first read — fine for correctness, but it means the parse-
@@ -556,6 +571,108 @@ pub(crate) fn find_latest_log_file(
         });
     }
     best.map(|(_, p)| p)
+}
+
+/// Number of past days of daily-rotated log files to keep on disk.
+/// PR #47 (IVV resource-leak follow-on to PR #46's rotation work):
+/// 14 days is roughly aligned with a typical support-ticket window
+/// (long enough to cover "issue happened last week") while keeping
+/// the on-disk footprint bounded. Operators can override via a
+/// follow-up admin-policy hook if needed; for now the constant is
+/// frozen in code.
+pub(crate) const AGENT_LOG_RETENTION_DAYS: u32 = 14;
+
+/// Pure-data prune selector. Returns the names of files in
+/// `file_names` that match `{prefix}.{YYYY-MM-DD}` and whose date
+/// strings sort lexically *strictly less than* `cutoff_iso`. ISO-
+/// 8601 date strings sort calendar-correctly so the string compare
+/// is sound. Files at the exact cutoff are kept (boundary semantics:
+/// "files older than `retention_days` are pruned").
+pub(crate) fn select_log_files_to_prune(
+    file_names: impl Iterator<Item = String>,
+    prefix: &str,
+    cutoff_iso: &str,
+) -> Vec<String> {
+    let suffix_prefix = format!("{prefix}.");
+    file_names
+        .filter_map(|name| {
+            let date_part = name.strip_prefix(&suffix_prefix)?;
+            if !is_iso_date(date_part) {
+                return None;
+            }
+            if date_part < cutoff_iso {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Compute the ISO-8601 cutoff date string for "today minus
+/// `retention_days`." Files dated strictly earlier than this are
+/// eligible for pruning. Uses `time::Date` arithmetic so month and
+/// year rollovers are handled correctly.
+pub(crate) fn cutoff_date_iso(now_utc: time::OffsetDateTime, retention_days: u32) -> String {
+    let today = now_utc.date();
+    let cutoff = today - time::Duration::days(retention_days as i64);
+    format!(
+        "{:04}-{:02}-{:02}",
+        cutoff.year(),
+        u8::from(cutoff.month()),
+        cutoff.day()
+    )
+}
+
+/// Remove daily-rotated log files older than `retention_days`.
+/// Returns the number of files successfully deleted. Failures (locked
+/// files, ACL denials) are logged at warn level and counted as not-
+/// deleted; the function never errors out — log retention is a
+/// best-effort housekeeping task, not a load-bearing startup step.
+pub(crate) fn prune_old_log_files(
+    dir: &std::path::Path,
+    prefix: &str,
+    retention_days: u32,
+    now_utc: time::OffsetDateTime,
+) -> usize {
+    let cutoff = cutoff_date_iso(now_utc, retention_days);
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let file_names: Vec<String> = read
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(|s| s.to_string()))
+        .collect();
+    let to_delete = select_log_files_to_prune(file_names.into_iter(), prefix, &cutoff);
+    let mut count = 0;
+    for name in to_delete {
+        let path = dir.join(&name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                count += 1;
+                tracing::debug!(
+                    path = %path.display(),
+                    "log retention: pruned old daily file"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "log retention: remove_file failed; will retry next startup"
+                );
+            }
+        }
+    }
+    if count > 0 {
+        tracing::info!(
+            removed = count,
+            cutoff = %cutoff,
+            retention_days,
+            "log retention: pruned old daily log files"
+        );
+    }
+    count
 }
 
 /// `YYYY-MM-DD` shape gate. Doesn't validate calendar correctness — a
@@ -1687,6 +1804,79 @@ mod tests {
     /// helper `agent_log_path()` uses to resolve "where is today's
     /// log" — necessary because the daily appender names files
     /// `agent.log.YYYY-MM-DD`, not the static `agent.log`.
+    #[test]
+    fn select_log_files_to_prune_drops_files_older_than_cutoff() {
+        // IVV resource-leak finding: PR #46 added daily rotation but
+        // not retention — `agent.log.YYYY-MM-DD` files accumulate
+        // indefinitely. The pure-function selector + io-side pruner
+        // trim files older than `AGENT_LOG_RETENTION_DAYS` (14) on
+        // every startup.
+        let names = vec![
+            "agent.log.2026-04-01".to_string(),
+            "agent.log.2026-05-06".to_string(),
+            "agent.log.2026-05-07".to_string(),
+            "agent.log.2026-05-20".to_string(),
+            "agent.log.2026-05-21".to_string(),
+            "unrelated.log".to_string(),
+            "agent.log.bak".to_string(),
+        ];
+        let mut pruned: Vec<String> =
+            select_log_files_to_prune(names.into_iter(), "agent.log", "2026-05-07");
+        pruned.sort();
+        assert_eq!(
+            pruned,
+            vec![
+                "agent.log.2026-04-01".to_string(),
+                "agent.log.2026-05-06".to_string(),
+            ],
+            "expected only files strictly older than the cutoff to be pruned"
+        );
+    }
+
+    #[test]
+    fn cutoff_date_iso_subtracts_retention_correctly_across_month_boundary() {
+        fn at_midnight(year: i32, month: u8, day: u8) -> time::OffsetDateTime {
+            let date = time::Date::from_calendar_date(
+                year,
+                time::Month::try_from(month).expect("valid month"),
+                day,
+            )
+            .expect("valid date");
+            time::PrimitiveDateTime::new(date, time::Time::MIDNIGHT).assume_utc()
+        }
+
+        // Same-month: 2026-05-21 minus 14 = 2026-05-07.
+        assert_eq!(cutoff_date_iso(at_midnight(2026, 5, 21), 14), "2026-05-07");
+        // Month rollover: 2026-05-05 minus 14 = 2026-04-21.
+        assert_eq!(cutoff_date_iso(at_midnight(2026, 5, 5), 14), "2026-04-21");
+        // Year rollover: 2026-01-05 minus 14 = 2025-12-22.
+        assert_eq!(cutoff_date_iso(at_midnight(2026, 1, 5), 14), "2025-12-22");
+    }
+
+    #[test]
+    fn prune_old_log_files_removes_dated_files_and_leaves_others() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("agent.log.2026-04-01"), b"old").unwrap();
+        std::fs::write(dir.path().join("agent.log.2026-05-21"), b"current").unwrap();
+        std::fs::write(dir.path().join("other.log"), b"keep").unwrap();
+        std::fs::write(dir.path().join("agent.log"), b"legacy").unwrap();
+
+        // now = 2026-05-21 00:00 UTC → cutoff = 2026-05-07.
+        let now = time::OffsetDateTime::from_unix_timestamp(1779321600).unwrap();
+        let removed = prune_old_log_files(dir.path(), "agent.log", 14, now);
+        assert_eq!(
+            removed, 1,
+            "expected exactly the 2026-04-01 file to be pruned"
+        );
+        assert!(!dir.path().join("agent.log.2026-04-01").exists());
+        assert!(dir.path().join("agent.log.2026-05-21").exists());
+        assert!(dir.path().join("other.log").exists());
+        assert!(
+            dir.path().join("agent.log").exists(),
+            "legacy static agent.log (no dated suffix) must not be touched"
+        );
+    }
+
     #[test]
     fn find_latest_log_file_picks_newest_dated_suffix() {
         let dir = tempfile::tempdir().expect("tempdir");

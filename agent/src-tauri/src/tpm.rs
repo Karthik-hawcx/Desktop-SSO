@@ -58,6 +58,13 @@ type WrapKeyCache = HashMap<String, (Instant, [u8; 32])>;
 static WRAP_KEY_CACHE: Lazy<Mutex<WrapKeyCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
 const WRAP_KEY_TTL: Duration = Duration::from_secs(300);
 
+/// Cap on `WRAP_KEY_CACHE` entries so a misbehaving caller can't grow
+/// the map without bound — each entry holds a 32-byte AES key derived
+/// from a Hello signature, so growth has both a memory cost and a
+/// secret-residence cost. 64 is generously above the practical
+/// account count and keeps the eviction sweep O(64) per insert.
+const WRAP_KEY_CACHE_MAX_ENTRIES: usize = 64;
+
 #[derive(Debug, Error)]
 pub enum TpmError {
     #[error("Windows Hello unavailable on this device — KeyCredentialManager.IsSupportedAsync returned false")]
@@ -253,9 +260,27 @@ fn sign_and_derive_key(credential: &KeyCredential) -> Result<[u8; 32], TpmError>
 
 /// Wipe the in-memory wrap-key cache. The next wrap/unwrap will re-prompt
 /// Hello unconditionally. Surfaced from the tray menu's "Lock now" action.
+///
+/// Zeroizes each entry's AES key bytes IN PLACE inside the HashMap's
+/// bucket, then clears the map. `HashMap::clear()` alone would just
+/// deallocate the buckets, leaving the secret bytes resident in
+/// whatever heap region the allocator hands back to the next caller.
+///
+/// **Why in-place, not after-remove:** `[u8; 32]` is `Copy`, so
+/// `HashMap::remove`/`drain` does a `memcpy` of the value out — the
+/// source slot in the bucket is left untouched. A subsequent
+/// `.zeroize()` on the moved-out local copy zeros the stack only;
+/// the original bytes remain resident in the bucket allocation. The
+/// `values_mut()` path mutates the entry in its own bucket slot, so
+/// the heap memory is wiped before `clear()` (or the next bucket
+/// reallocation) releases it. PR #47 review fix.
 pub fn clear_wrap_cache() -> usize {
+    use zeroize::Zeroize;
     if let Ok(mut cache) = WRAP_KEY_CACHE.lock() {
         let n = cache.len();
+        for entry in cache.values_mut() {
+            entry.1.zeroize();
+        }
         cache.clear();
         n
     } else {
@@ -264,18 +289,68 @@ pub fn clear_wrap_cache() -> usize {
 }
 
 fn cache_get(name: &str) -> Option<[u8; 32]> {
+    use zeroize::Zeroize;
     let mut cache = WRAP_KEY_CACHE.lock().ok()?;
     let entry = cache.get(name)?;
     if entry.0.elapsed() <= WRAP_KEY_TTL {
         Some(entry.1)
     } else {
+        // Stale entry — PR #47 review fix: zeroize IN PLACE inside
+        // the bucket before remove, so the source slot is wiped
+        // before the value moves out. A naive `cache.remove(...);
+        // bytes.zeroize();` would only zero the moved-out local copy
+        // and leave the original bytes resident in the bucket.
+        if let Some(entry) = cache.get_mut(name) {
+            entry.1.zeroize();
+        }
         cache.remove(name);
         None
     }
 }
 
 fn cache_put(name: &str, key: [u8; 32]) {
+    use zeroize::Zeroize;
     if let Ok(mut cache) = WRAP_KEY_CACHE.lock() {
+        // Refresh path: replacing the same key in-place — no cap
+        // logic needed, just zeroize the previous bytes via the
+        // already-in-bucket `&mut` reference.
+        if let Some(prev) = cache.get_mut(name) {
+            prev.0 = Instant::now();
+            prev.1.zeroize();
+            prev.1 = key;
+            return;
+        }
+        if cache.len() >= WRAP_KEY_CACHE_MAX_ENTRIES {
+            // Opportunistic sweep of TTL-expired entries before
+            // resorting to oldest-first eviction. PR #47 review fix:
+            // zeroize IN PLACE before remove (see `cache_get`).
+            let now = Instant::now();
+            let stale_keys: Vec<String> = cache
+                .iter()
+                .filter(|(_, (when, _))| now.duration_since(*when) > WRAP_KEY_TTL)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in stale_keys {
+                if let Some(entry) = cache.get_mut(&k) {
+                    entry.1.zeroize();
+                }
+                cache.remove(&k);
+            }
+        }
+        if cache.len() >= WRAP_KEY_CACHE_MAX_ENTRIES {
+            // Still at cap → evict the single oldest by Instant. PR
+            // #47 review fix: zeroize IN PLACE before remove.
+            let oldest_key = cache
+                .iter()
+                .min_by_key(|(_, (when, _))| *when)
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest_key {
+                if let Some(entry) = cache.get_mut(&k) {
+                    entry.1.zeroize();
+                }
+                cache.remove(&k);
+            }
+        }
         cache.insert(name.to_string(), (Instant::now(), key));
     }
 }
@@ -329,5 +404,53 @@ mod tests {
         let a = credential_name("cfg", "u@example.com");
         let b = credential_name("cfg", "u@example.com");
         assert_eq!(a, b);
+    }
+
+    /// Lock for serializing tests that mutate the global
+    /// `WRAP_KEY_CACHE`. Rust's default test harness runs tests
+    /// concurrently within a binary; without this lock, a concurrent
+    /// test invoking `clear_wrap_cache` could interleave with our
+    /// seed/check cycle and the size assertions would flake.
+    static WRAP_KEY_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// IVV resource-leak finding: pre-fix, `WRAP_KEY_CACHE` was an
+    /// unbounded `HashMap<String, (Instant, [u8; 32])>`. Each entry
+    /// is a 32-byte AES key held under Hello-derivation TTL (5 min);
+    /// a misbehaving caller forging unique credential names could
+    /// balloon the map AND leave AES key material resident across
+    /// rotations. Bounded via `WRAP_KEY_CACHE_MAX_ENTRIES = 64`; on
+    /// eviction the key bytes are zeroized before drop.
+    #[test]
+    fn wrap_key_cache_caps_at_max_entries_evicting_oldest_on_insert() {
+        let _guard = WRAP_KEY_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        clear_wrap_cache();
+
+        for i in 0..WRAP_KEY_CACHE_MAX_ENTRIES {
+            cache_put(&format!("Hawcx:test-{i:064x}"), [i as u8; 32]);
+        }
+        assert_eq!(
+            WRAP_KEY_CACHE.lock().unwrap().len(),
+            WRAP_KEY_CACHE_MAX_ENTRIES,
+            "after seeding {WRAP_KEY_CACHE_MAX_ENTRIES} entries the cache should be at cap"
+        );
+
+        // One more insert must evict, not grow past cap.
+        cache_put("Hawcx:trigger-eviction", [0xFE; 32]);
+        let after_size = WRAP_KEY_CACHE.lock().unwrap().len();
+        assert_eq!(
+            after_size, WRAP_KEY_CACHE_MAX_ENTRIES,
+            "cache exceeded cap: got {after_size}, want {WRAP_KEY_CACHE_MAX_ENTRIES}"
+        );
+
+        // First-seeded entry should be gone.
+        let evicted_key = format!("Hawcx:test-{:064x}", 0);
+        assert!(
+            !WRAP_KEY_CACHE.lock().unwrap().contains_key(&evicted_key),
+            "expected the oldest entry to have been evicted on overflow"
+        );
+
+        clear_wrap_cache();
     }
 }

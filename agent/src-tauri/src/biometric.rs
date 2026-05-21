@@ -32,6 +32,48 @@ type PresenceCache = HashMap<String, Instant>;
 static PRESENCE_CACHE: Lazy<Mutex<PresenceCache>> = Lazy::new(|| Mutex::new(HashMap::new()));
 const UNIVERSAL_KEY: &str = "__universal__";
 
+/// Cap on `PRESENCE_CACHE` entries so a misbehaving caller (or a
+/// compromised SDK forging unique `(config_id, email)` pairs) can't
+/// grow the map without bound. 64 is generously above the practical
+/// account count (rarely more than a handful per Windows user) and
+/// keeps the eviction sweep O(64) per insert — trivially cheap.
+const PRESENCE_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Insert `(key, now)` into `cache`. If `cache` is at or above the
+/// cap, opportunistically sweep TTL-expired entries first; if it's
+/// still at the cap after the sweep, evict the single oldest entry
+/// by `Instant` so the new insert lands without growing the map.
+///
+/// Pulled out as a free function (not a method on PresenceCache)
+/// because `PresenceCache` is a type alias for `HashMap`; the
+/// helper takes a `&mut HashMap` instead. Pure-data design so the
+/// behavior can be tested without driving the global cache.
+fn insert_bounded(cache: &mut PresenceCache, key: String, now: Instant, ttl: Duration) {
+    use std::collections::hash_map::Entry;
+    if let Entry::Occupied(mut e) = cache.entry(key.clone()) {
+        // Refreshing an existing key — no growth, no eviction.
+        e.insert(now);
+        return;
+    }
+    if cache.len() >= PRESENCE_CACHE_MAX_ENTRIES {
+        // Sweep stale entries first.
+        cache.retain(|_, when| now.duration_since(*when) <= ttl);
+    }
+    if cache.len() >= PRESENCE_CACHE_MAX_ENTRIES {
+        // Still full → evict the single oldest by Instant. A linear
+        // walk over <= 64 entries is cheaper than maintaining a
+        // separate LRU structure.
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, when)| **when)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(key, now);
+}
+
 fn presence_ttl() -> Duration {
     Duration::from_secs(crate::settings::current().presence_ttl_secs)
 }
@@ -106,7 +148,7 @@ pub fn note_presence_for(config_id: &str, email: &str) {
     // observability-only and never short-circuits a Hello prompt.
     let key = account_cache_key(config_id, email);
     if let Ok(mut g) = PRESENCE_CACHE.lock() {
-        g.insert(key, Instant::now());
+        insert_bounded(&mut g, key, Instant::now(), presence_ttl());
     }
 }
 
@@ -238,7 +280,7 @@ async fn verify_user_presence_inner(
     if outcome.is_ok() {
         if let Some(k) = key {
             if let Ok(mut g) = PRESENCE_CACHE.lock() {
-                g.insert(k, Instant::now());
+                insert_bounded(&mut g, k, Instant::now(), ttl);
             }
         }
     }
@@ -350,6 +392,61 @@ mod tests {
         assert_ne!(a, c, "different config_ids must hash differently");
         assert_ne!(b, c);
     }
+
+    /// IVV resource-leak finding: pre-fix, `PRESENCE_CACHE` was an
+    /// unbounded `HashMap<String, Instant>`. A misbehaving caller (or
+    /// a malicious SDK forging unique `(config_id, email)` pairs)
+    /// could grow the map without bound. In practice the agent serves
+    /// a small number of accounts, but the contract didn't enforce it.
+    /// Bounded with `PRESENCE_CACHE_MAX_ENTRIES = 64`; on insert above
+    /// the cap, evict the oldest entry first (also sweep stale TTL-
+    /// expired entries opportunistically).
+    #[test]
+    fn presence_cache_caps_at_max_entries_evicting_oldest_on_insert() {
+        // Acquire the global cache lock and drop a guard so other
+        // tests using PRESENCE_CACHE don't trip over our seeded state.
+        // We mutate the static directly via `note_presence_for` so any
+        // ordering we set is the order the cache observes.
+        let _guard = PRESENCE_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        clear_presence_cache();
+
+        // Seed exactly MAX_ENTRIES entries.
+        for i in 0..PRESENCE_CACHE_MAX_ENTRIES {
+            note_presence_for("cfg", &format!("acct-{i}@example.com"));
+        }
+        // Confirm we hit the cap exactly.
+        assert_eq!(
+            PRESENCE_CACHE.lock().unwrap().len(),
+            PRESENCE_CACHE_MAX_ENTRIES,
+            "after seeding {PRESENCE_CACHE_MAX_ENTRIES} entries the cache should be exactly at cap"
+        );
+
+        // Inserting one more must evict the oldest, NOT grow past cap.
+        note_presence_for("cfg", "trigger-eviction@example.com");
+        let after_size = PRESENCE_CACHE.lock().unwrap().len();
+        assert_eq!(
+            after_size, PRESENCE_CACHE_MAX_ENTRIES,
+            "cache exceeded cap after one extra insert: got {after_size}, want {PRESENCE_CACHE_MAX_ENTRIES}"
+        );
+
+        // The very-first seeded entry should be the one evicted.
+        let evicted_key = account_cache_key("cfg", "acct-0@example.com");
+        assert!(
+            !PRESENCE_CACHE.lock().unwrap().contains_key(&evicted_key),
+            "expected the oldest entry (acct-0) to have been evicted on overflow"
+        );
+
+        clear_presence_cache();
+    }
+
+    /// Lock to serialize the cap-test against any other test that
+    /// mutates `PRESENCE_CACHE`. Rust's default test harness runs
+    /// tests concurrently within a binary; without this lock, a
+    /// concurrent test calling `note_presence_for` would interleave
+    /// with our seed/check cycle and the size assertions would flake.
+    static PRESENCE_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[tokio::test]
     async fn run_blocking_with_timeout_returns_timeout_variant_when_exceeded() {
