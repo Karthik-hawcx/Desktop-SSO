@@ -10,6 +10,14 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
+### Added (dev/test — macOS SAML E2E harness with mock Windows Hello)
+- **`mock-agent/mock-agent.mjs` (new).** A macOS/dev stand-in for the Windows-only agent's loopback surface: HTTPS on `127.0.0.1:4443` serving `/v1/health`, `/v1/presence_check` (auto-approves → **mock Windows Hello**), and `/v1/list_accounts`. The self-signed `127.0.0.1` cert auto-generates on first run (`*.pem` gitignored, never committed). Implements ONLY the presence surface — NOT the TPM/UAK crypto endpoints (`uak_create`/`uak_derive`/`setup_device_full`/…); the device ZKP still runs in the browser SDK's default IndexedDB path, which works on macOS. This lets the Hello-gated SAML login UX be exercised on a Mac without a Windows box or a TPM.
+- **`mac-saml-e2e/` (new).** Self-contained harness for the SP-initiated SAML SSO round-trip on macOS:
+  - `demo-spa/` — the customer "Sign in with Hawcx SAML" MSAL app (OIDC → Entra).
+  - `e2e/` — a Playwright test driving SPA → Entra → local `hx_hosted_login` SAML mode → mock Hello → OTP → deployed `/v1/saml/complete` → Entra id_token. It intercepts the deployed `/v1/saml/sso` redirect (which targets a cluster-internal DNS unreachable from a Mac), reads its `Location`, and reroutes the browser to the LOCAL hosted login with the same `saml_req_id`/`saml_callback`/`login_hint`; `/v1/*` passes through to the deployed backend. Runs with `ignoreHTTPSErrors` to accept the mock agent's self-signed cert.
+  - `README.md` — architecture, setup/run (mock agent + local `hx_hosted_login@saml-login-ui` + SPA), the SAML/Entra identifiers (`test-again` tenant, federated `user1@hawcxpilot.hawcx.com`), mocked-vs-real breakdown, and troubleshooting.
+  - No secrets committed — the SAML signing key stays in AWS Secrets Manager; the OTP is the fixed dev test code.
+
 ### Documentation (folded into the same PR as the ECDSA P-256 swap)
 - **`README.md` — "Security model at a glance" kill-switch row.** Now references `TRUSTED_OPS_KEYS_RAW`, the AWS KMS ceremony at [`docs/ADVISORY-KEY-CEREMONY.md`](docs/ADVISORY-KEY-CEREMONY.md), and the multi-key rotation property. Closes PR #50's `/code-review` finding "README not updated for security-model addition" (same pattern PRs #46/#47/#49 reviews flagged).
 - **`docs/ADVISORY-KEY-CEREMONY.md` — fix broken cross-reference.** The "Signing an advisory" section previously cited a non-existent `agent/src-tauri/tests/advisory_publishing_smoke.rs` integration test as the byte-for-byte reference; updated to point at the three unit tests in `advisories.rs::tests` that actually pin the wire-format contract, and notes the dedicated smoke test as a follow-up. Closes PR #50's `/code-review` finding "runbook references non-existent test file."
