@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sign in with Hawcx SAML — Entra OIDC demo</title>
+  <!-- MSAL Browser v3 (UMD global `msal`) -->
+  <script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@3/lib/msal-browser.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131925;
+      --panel-2: #0e131d;
+      --border: #232c3b;
+      --fg: #e6edf6;
+      --fg-dim: #8b97a8;
+      --accent: #4f8cff;
+      --accent-hover: #6fa1ff;
+      --danger-bg: #2a1417;
+      --danger-border: #5b2330;
+      --danger-fg: #ff8a9a;
+      --ok: #58d6a0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      display: flex;
+      justify-content: center;
+      padding: 48px 20px;
+    }
+    .wrap { width: 100%; max-width: 760px; }
+    h1 { font-size: 22px; margin: 0 0 4px; letter-spacing: -0.01em; }
+    .sub { color: var(--fg-dim); margin: 0 0 28px; font-size: 14px; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+      margin-bottom: 18px;
+    }
+    label { display: block; font-size: 13px; color: var(--fg-dim); margin: 0 0 6px; }
+    input[type=email] {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--fg);
+      font-size: 15px;
+      margin-bottom: 14px;
+    }
+    input[type=email]:focus { outline: none; border-color: var(--accent); }
+    button {
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      border-radius: 9px;
+      border: 1px solid transparent;
+      padding: 11px 18px;
+      transition: background .15s, border-color .15s;
+    }
+    .btn-primary { background: var(--accent); color: #fff; width: 100%; font-size: 15px; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-ghost { background: transparent; color: var(--fg-dim); border-color: var(--border); }
+    .btn-ghost:hover { color: var(--fg); border-color: var(--accent); }
+    .note {
+      font-size: 13px;
+      color: var(--fg-dim);
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 13px;
+      margin-top: 14px;
+    }
+    .claims-grid {
+      display: grid;
+      grid-template-columns: 150px 1fr;
+      gap: 8px 16px;
+      margin: 4px 0 18px;
+    }
+    .claims-grid .k { color: var(--fg-dim); font-size: 13px; }
+    .claims-grid .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; word-break: break-all; }
+    .claims-grid .v.empty { color: #5b6678; }
+    pre {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 14px;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      color: #cdd8e6;
+      max-height: 340px;
+      margin: 0;
+    }
+    .signed-in-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+    .signed-in-head .who { font-size: 16px; font-weight: 600; }
+    .signed-in-head .who small { display: block; color: var(--fg-dim); font-weight: 400; font-size: 13px; }
+    .badge { display: inline-block; font-size: 12px; color: var(--ok); border: 1px solid #244b3c; background: #10231b; border-radius: 999px; padding: 2px 10px; }
+    .config { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; color: var(--fg-dim); }
+    .config div { padding: 3px 0; word-break: break-all; }
+    .config .ck { color: #6f7d90; }
+    .err {
+      display: none;
+      background: var(--danger-bg);
+      border: 1px solid var(--danger-border);
+      color: var(--danger-fg);
+      border-radius: 9px;
+      padding: 12px 14px;
+      margin-bottom: 18px;
+      font-size: 13.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .err.show { display: block; }
+    .section-title { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--fg-dim); margin: 0 0 12px; }
+    a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Sign in with Hawcx SAML</h1>
+    <p class="sub">Relying-party app → Microsoft Entra ID (OIDC Auth Code + PKCE). Federated-domain users are transparently routed to Hawcx.</p>
+
+    <div id="error" class="err"></div>
+
+    <!-- Signed-out -->
+    <div id="signed-out" class="card" style="display:none">
+      <label for="email">Email (optional — pre-fills Entra home-realm discovery)</label>
+      <input id="email" type="email" placeholder="you@federated-domain.com" autocomplete="username" />
+      <button id="signin" class="btn-primary">Sign in with Hawcx SAML</button>
+      <div class="note">
+        Use a <strong>federated-domain</strong> email to be routed to Hawcx (passwordless).
+        Other accounts get a normal Microsoft password page.
+      </div>
+    </div>
+
+    <!-- Signed-in -->
+    <div id="signed-in" class="card" style="display:none">
+      <div class="signed-in-head">
+        <div class="who">
+          <span id="si-name">Signed in</span>
+          <small id="si-upn"></small>
+        </div>
+        <span class="badge">ID token received</span>
+      </div>
+
+      <div class="claims-grid" id="claims-prominent"></div>
+
+      <p class="section-title">Full ID token claims</p>
+      <pre id="claims-json">{}</pre>
+
+      <div style="margin-top:16px">
+        <button id="signout" class="btn-ghost">Sign out</button>
+      </div>
+    </div>
+
+    <!-- Config -->
+    <div class="card">
+      <p class="section-title">Config</p>
+      <div class="config">
+        <div><span class="ck">authority&nbsp;&nbsp;&nbsp;</span> <span id="cfg-authority"></span></div>
+        <div><span class="ck">client_id&nbsp;&nbsp;&nbsp;</span> <span id="cfg-client"></span></div>
+        <div><span class="ck">redirect_uri</span> <span id="cfg-redirect"></span></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ─── CONFIG ──────────────────────────────────────────────────────────────
+    const CONFIG = {
+      clientId:    "2593bbbb-84d8-48d7-905d-a831e7548c75",            // Entra app reg "Karthik-demo"
+      tenantId:    "a22822c0-6d5e-4ebd-89ce-e5585897bbae",            // Directory (tenant) ID
+      get authority() { return "https://login.microsoftonline.com/" + this.tenantId; },
+      redirectUri: "http://localhost:5173",                          // MUST match the SPA redirect URI in Entra
+      scopes:      ["openid", "profile", "email"],
+      cache:       "sessionStorage",
+    };
+    // ─────────────────────────────────────────────────────────────────────────
+
+    const $ = (id) => document.getElementById(id);
+
+    function showError(e) {
+      if (!e) return;
+      const box = $("error");
+      const msg = e.errorMessage || e.message || String(e);
+      box.textContent = "⚠ " + msg;
+      box.classList.add("show");
+      console.error("[msal]", e);
+    }
+    function clearError() { $("error").classList.remove("show"); }
+
+    // Reflect config in the UI
+    $("cfg-authority").textContent = CONFIG.authority;
+    $("cfg-client").textContent = CONFIG.clientId;
+    $("cfg-redirect").textContent = CONFIG.redirectUri;
+
+    const pca = new msal.PublicClientApplication({
+      auth: {
+        clientId: CONFIG.clientId,
+        authority: CONFIG.authority,
+        redirectUri: CONFIG.redirectUri,
+        postLogoutRedirectUri: CONFIG.redirectUri,
+      },
+      cache: { cacheLocation: CONFIG.cache },
+    });
+
+    function renderSignedOut() {
+      $("signed-in").style.display = "none";
+      $("signed-out").style.display = "block";
+    }
+
+    function renderSignedIn(account) {
+      const claims = (account && account.idTokenClaims) || {};
+      $("signed-out").style.display = "none";
+      $("signed-in").style.display = "block";
+
+      $("si-name").textContent = claims.name || account.name || account.username || "Signed in";
+      $("si-upn").textContent = claims.preferred_username || account.username || "";
+
+      // Prominent claims
+      const prominent = ["iss", "aud", "sub", "name", "preferred_username", "email"];
+      const grid = $("claims-prominent");
+      grid.innerHTML = "";
+      for (const key of prominent) {
+        const k = document.createElement("div"); k.className = "k"; k.textContent = key;
+        const v = document.createElement("div"); v.className = "v";
+        const val = claims[key];
+        if (val === undefined || val === null || val === "") { v.textContent = "—"; v.classList.add("empty"); }
+        else { v.textContent = Array.isArray(val) ? val.join(", ") : String(val); }
+        grid.appendChild(k); grid.appendChild(v);
+      }
+
+      // Full claims JSON
+      $("claims-json").textContent = JSON.stringify(claims, null, 2);
+    }
+
+    // Click → redirect to Entra (which routes federated-domain users to Hawcx)
+    $("signin").addEventListener("click", async () => {
+      clearError();
+      const email = $("email").value.trim();
+      const request = { scopes: CONFIG.scopes, prompt: "login" };
+      if (email) request.loginHint = email;
+      try {
+        await pca.loginRedirect(request);
+      } catch (e) { showError(e); }
+    });
+
+    $("signout").addEventListener("click", async () => {
+      clearError();
+      try {
+        await pca.logoutRedirect({ account: pca.getActiveAccount() || undefined });
+      } catch (e) { showError(e); }
+    });
+
+    // On load: init → complete any redirect round-trip → render.
+    (async () => {
+      try {
+        await pca.initialize();
+        const result = await pca.handleRedirectPromise();
+        let account = (result && result.account) || pca.getActiveAccount() || pca.getAllAccounts()[0] || null;
+        if (account) {
+          pca.setActiveAccount(account);
+          renderSignedIn(account);
+        } else {
+          renderSignedOut();
+        }
+      } catch (e) {
+        showError(e);
+        renderSignedOut();
+      }
+    })();
+  </script>
+</body>
+</html>

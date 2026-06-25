@@ -1,0 +1,13 @@
+{
+  "name": "hawcx-saml-mac-e2e",
+  "private": true,
+  "type": "module",
+  "description": "Playwright E2E: SAML SSO on macOS via hx_hosted_login + mock Windows Hello.",
+  "scripts": {
+    "test": "playwright test",
+    "test:headless": "PW_HEADLESS=1 playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.58.2"
+  }
+}

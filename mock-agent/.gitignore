@@ -1,0 +1,2 @@
+# Self-signed loopback cert is generated on first run by mock-agent.mjs — never commit it.
+*.pem
