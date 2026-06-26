@@ -23,7 +23,12 @@ import { test, expect, type Page } from "@playwright/test";
 test.use({ ignoreHTTPSErrors: true }); // accept the mock agent's self-signed 127.0.0.1 cert
 
 const SPA_URL = "http://localhost:5173";
-const HOSTED_LOGIN_LOCAL = "http://localhost:5174/login/";
+// Port the local hx_hosted_login dev server listens on. Mac mock-Hello harness
+// uses 5174; the Windows real-agent run uses 3000 because the agent's CORS
+// allowlist is hardcoded to localhost:3000 (so the presence/Hello call is only
+// accepted from that origin). Override with HOSTED_LOGIN_PORT=3000.
+const HOSTED_LOGIN_PORT = process.env.HOSTED_LOGIN_PORT || "5174";
+const HOSTED_LOGIN_LOCAL = `http://localhost:${HOSTED_LOGIN_PORT}/login/`;
 const SAML_LOGIN_HOST = "hx-dev-eks-api.hawcx.com"; // deployed SAML_LOGIN_UI_URL host
 const TEST_EMAIL = "user1@hawcxpilot.hawcx.com";
 const OTP = "123456";
@@ -105,7 +110,7 @@ test("SAML via hx_hosted_login + mock Windows Hello → Entra id_token", async (
   }
 
   // 3) Local hosted-login (rerouted) — SAML mode + mock Hello
-  await page.waitForURL((u) => u.host === "localhost:5174", { timeout: 60_000 });
+  await page.waitForURL((u) => u.host === `localhost:${HOSTED_LOGIN_PORT}`, { timeout: 60_000 });
   await page.waitForLoadState("domcontentloaded").catch(() => {});
   log(`on local hosted-login: ${page.url().slice(0, 90)}`);
   await shot(page, "mh-03-hosted-login");
