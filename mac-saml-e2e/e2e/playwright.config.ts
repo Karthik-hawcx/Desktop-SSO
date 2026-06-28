@@ -6,6 +6,7 @@ import { defineConfig } from "@playwright/test";
 // so we can see exactly where it stops if it stumbles.
 export default defineConfig({
   testDir: "./tests",
+  testMatch: /saml-mock-hello\.spec\.ts/,
   timeout: 240_000,
   expect: { timeout: 30_000 },
   fullyParallel: false,
