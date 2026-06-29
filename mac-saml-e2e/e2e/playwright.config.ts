@@ -28,6 +28,20 @@ export default defineConfig({
     // isn't installed, set PW_VIDEO=off. Defaults to "on".
     video: process.env.PW_VIDEO === "off" ? "off" : "on",
     trace: "on",
-    launchOptions: { slowMo: 250 },
+    launchOptions: {
+      slowMo: 250,
+      // Chrome 130+ / Edge equivalent introduced an interactive permission
+      // prompt for public-HTTPS → loopback fetches ("Local Network
+      // Access"). Without disabling it, the deployed-origin SPA's probe
+      // to https://127.0.0.1:4443 fails with `Permission was denied for
+      // this request to access the loopback address space`, and
+      // Playwright can't dismiss the prompt. NOT a production posture;
+      // real end-users will see the prompt and click Allow themselves.
+      // Defense-in-depth: disable the older PNA block flag too. Set
+      // PW_ENABLE_LNA=1 to keep enforcement on.
+      args: process.env.PW_ENABLE_LNA === "1"
+        ? []
+        : ["--disable-features=LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests"],
+    },
   },
 });
