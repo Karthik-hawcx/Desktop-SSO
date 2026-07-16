@@ -12,7 +12,7 @@ import { defineConfig } from "@playwright/test";
  *   E2E_SAML_EMAIL         default user1@hawcxpilot.hawcx.com
  *   E2E_SAML_OTP           default 123456
  *   E2E_SAML_ENTRA_TENANT  default a22822c0-… (asserted in the id_token iss)
- *   E2E_SAML_HOSTED_HOST   default hx-dev-eks-api.hawcx.com
+ *   E2E_SAML_HOSTED_HOST   default dev-demo-api.hawcx.com
  */
 export default defineConfig({
   testDir: "./tests",

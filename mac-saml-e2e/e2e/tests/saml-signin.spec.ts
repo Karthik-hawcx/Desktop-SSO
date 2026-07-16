@@ -5,7 +5,7 @@ import { type Page, expect, test } from "@playwright/test";
  *
  * Drives the full RP round trip against a LIVE deployment:
  *   ACME demo (SAML tab) → MSAL → Microsoft Entra → (federated hawcxpilot.hawcx.com)
- *   → Hawcx hosted login (hx-dev-eks-api.hawcx.com/login) → OTP → SAML assertion
+ *   → Hawcx hosted login (dev-demo-api.hawcx.com/login) → OTP → SAML assertion
  *   → Entra → back to the demo with an Entra-issued ID token.
  *
  * See playwright.saml.config.ts for env knobs. The OTP is the fixed test value
@@ -19,7 +19,7 @@ const BASE_URL = process.env.E2E_SAML_BASE_URL ?? "https://hx-dev-demo-hosted.ha
 const EMAIL = process.env.E2E_SAML_EMAIL ?? "user1@hawcxpilot.hawcx.com";
 const OTP = process.env.E2E_SAML_OTP ?? "123456";
 const ENTRA_TENANT = process.env.E2E_SAML_ENTRA_TENANT ?? "a22822c0-6d5e-4ebd-89ce-e5585897bbae";
-const HOSTED_LOGIN_HOST = process.env.E2E_SAML_HOSTED_HOST ?? "hx-dev-eks-api.hawcx.com";
+const HOSTED_LOGIN_HOST = process.env.E2E_SAML_HOSTED_HOST ?? "dev-demo-api.hawcx.com";
 
 const APP_HOST = new URL(BASE_URL).host;
 

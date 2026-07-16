@@ -41,13 +41,13 @@ Customer SPA → Entra ID → (federated domain) → Hawcx hosted login UI
                           └────────┼─────────────────────────────────────────────┼──────────┘
                                    │ SAML assertion (signed)                      │ HTTPS
                                    ▼                                              ▼
-                         ┌──────────────────────────── deployed (hx-dev-eks) ───────────────┐
+                         ┌──────────────────────────── deployed (hx-dev-demo-eks) ───────────────┐
                          │  hx-auth  /v1/saml/sso · /v1/saml/complete · /v1/auth  (REAL)     │
                          └──────────────────────────────────────────────────────────────────┘
 ```
 
 **Legend:** local = SPA, hosted login, mock agent. mocked = Windows Hello prompt only.
-real/deployed = Entra + hx-auth (SAML IdP, auth API, assertion signing) on `hx-dev-eks`.
+real/deployed = Entra + hx-auth (SAML IdP, auth API, assertion signing) on `hx-dev-demo-eks`.
 
 ### Flow, step by step
 1. SPA (`:5173`) → `loginRedirect` to Entra with `login_hint=user1@hawcxpilot.hawcx.com`.
@@ -127,23 +127,23 @@ are the additions that make the Mac/mock-Hello run work:
 
 ## 5. SAML credentials & identifiers
 
-All values below are **dev/test identifiers** on the `hx-dev-eks` dev cluster and a demo Entra
+All values below are **dev/test identifiers** on the `hx-dev-demo-eks` dev cluster and a demo Entra
 tenant. **No secrets are included** — the SAML signing private key lives in AWS Secrets Manager
-(`hawcx/federation/saml/e87e9972…`), never here; the OTP is a fixed *test* code.
+(`hawcx/federation/saml/0b96b76b…`), never here; the OTP is a fixed *test* code.
 
 ### Hawcx tenant (the SAML IdP side)
 | Field | Value |
 |---|---|
-| Project / tenant slug | `test-again` |
-| `project_id` (tenant_id) | `e87e9972-46ec-4aef-8dcc-4684e777f8a1` |
-| `config_id` (Kong `x-config-id`) | `MDcFr38PIF3J1WmveHAsEnpJlMRwHVRy` |
-| Cluster | `hx-dev-eks` (us-east-2, acct `975050144940`) |
-| SAML `entity_id` | `https://hx-dev-eks-api.hawcx.com/saml/e87e9972-46ec-4aef-8dcc-4684e777f8a1` |
-| SAML `sso_url` | `https://hx-dev-eks-api.hawcx.com/v1/saml/sso?tenant_id=e87e9972-46ec-4aef-8dcc-4684e777f8a1` |
-| SAML metadata | `https://hx-dev-eks-api.hawcx.com/v1/saml/metadata?project_id=e87e9972-46ec-4aef-8dcc-4684e777f8a1` |
+| Project / tenant slug | `saml-demo` |
+| `project_id` (tenant_id) | `0b96b76b-fcab-4e11-acfd-559f459eb7cb` |
+| `config_id` (Kong `x-config-id`) | `8qaQNSoJmAUD915ewTDsNZJIuzqyxNLk` |
+| Cluster | `hx-dev-demo-eks` (us-east-2, acct `975050144940`) |
+| SAML `entity_id` | `https://dev-demo-api.hawcx.com/saml/0b96b76b-fcab-4e11-acfd-559f459eb7cb` |
+| SAML `sso_url` | `https://dev-demo-api.hawcx.com/v1/saml/sso?tenant_id=0b96b76b-fcab-4e11-acfd-559f459eb7cb` |
+| SAML metadata | `https://dev-demo-api.hawcx.com/v1/saml/metadata?project_id=0b96b76b-fcab-4e11-acfd-559f459eb7cb` |
 | `name_id_source` | `email` (NameID = base64(email), persistent) |
-| Public API base | `https://hx-dev-eks-api.hawcx.com` |
-| Fixed test OTP | `123456` (`AUTH_TEST_FIXED_OTP` on hx-dev-eks) |
+| Public API base | `https://dev-demo-api.hawcx.com` |
+| Fixed test OTP | `123456` (`AUTH_TEST_FIXED_OTP` on hx-dev-demo-eks) |
 
 ### Microsoft Entra (the SP side)
 | Field | Value |
@@ -152,7 +152,7 @@ tenant. **No secrets are included** — the SAML signing private key lives in AW
 | App registration | `Karthik-demo` |
 | App (client) ID | `2593bbbb-84d8-48d7-905d-a831e7548c75` |
 | SPA redirect URI | `http://localhost:5173` |
-| Federated domain | `hawcxpilot.hawcx.com` (promoted to root + federated → test-again via `internalDomainFederation`) |
+| Federated domain | `hawcxpilot.hawcx.com` (promoted to root + federated → saml-demo via `internalDomainFederation`) |
 | `federatedIdpMfaBehavior` | `acceptIfMfaDoneByFederatedIdp` |
 
 ### Federated test user
@@ -189,8 +189,8 @@ cd hx_desktop_agent/mock-agent && node mock-agent.mjs
 # (2) Hawcx hosted login in SAML mode  →  http://localhost:5174/login/
 #     (from the hx_hosted_login repo, branch saml-login-ui)
 cd hx_hosted_login
-VITE_SAML_CONFIG_ID=MDcFr38PIF3J1WmveHAsEnpJlMRwHVRy \
-VITE_SAML_API_BASE=https://hx-dev-eks-api.hawcx.com/v1 \
+VITE_SAML_CONFIG_ID=8qaQNSoJmAUD915ewTDsNZJIuzqyxNLk \
+VITE_SAML_API_BASE=https://dev-demo-api.hawcx.com/v1 \
   npm run dev -- --port 5174 --strictPort
 
 # (3) customer SPA  →  http://localhost:5173
@@ -237,7 +237,7 @@ agent's self-signed `127.0.0.1` cert is accepted.
 | `DNS_PROBE_FINISHED_NXDOMAIN` on `hx-hosted-login-service…svc` | The login-UI reroute didn't fire. Confirm the `/v1/saml/sso` intercept in the spec; the test must run, not a manual browser. |
 | Stuck on "Let's keep your account secure" (Authenticator) | Entra **Security Defaults** is ON — disable it (§3). |
 | `saml_session_mismatch` at `/complete` | The SDK didn't forward `samlReqId`. Ensure `hx_hosted_login` uses `@hawcx/core ≥ 3.2.0` and SAML mode passes `samlReqId` (it does on `saml-login-ui`). |
-| `session_not_found` at `/complete` | Auth happened under the wrong tenant. Confirm `VITE_SAML_CONFIG_ID=MDcFr38…` (test-again). |
+| `session_not_found` at `/complete` | Auth happened under the wrong tenant. Confirm `VITE_SAML_CONFIG_ID=8qaQNSoJ…` (saml-demo). |
 | Hosted login shows "SAML is not configured" | The `VITE_SAML_CONFIG_ID` override isn't set, so it tried the undeployed `/v1/saml/login-config`. Set it. |
-| OTP rejected | On hx-dev-eks the fixed test OTP is `123456`. If it changed, check `AUTH_TEST_FIXED_OTP` on the `hx-auth` pod. |
+| OTP rejected | On hx-dev-demo-eks the fixed test OTP is `123456`. If it changed, check `AUTH_TEST_FIXED_OTP` on the `hx-auth` pod. |
 | `hello-status` shows "Desktop agent not detected" | Mock agent isn't running / cert not accepted. Start `mock-agent.mjs`; the test sets `ignoreHTTPSErrors`. |

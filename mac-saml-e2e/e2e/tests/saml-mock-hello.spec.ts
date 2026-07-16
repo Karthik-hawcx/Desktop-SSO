@@ -7,15 +7,15 @@ import { test, expect, type Page } from "@playwright/test";
  * no /v1/auth samlReqId injection. Instead:
  *   - hx_hosted_login runs locally (Vite :5174) in SAML mode; the @hawcx SDK
  *     (>=3.2.0) forwards `saml_req_id` natively and the config-id comes from
- *     VITE_SAML_CONFIG_ID (test-again) — both real code paths.
+ *     VITE_SAML_CONFIG_ID (saml-demo) — both real code paths.
  *   - The mock agent (https://127.0.0.1:4443) stands in for the Windows-only
  *     daemon and auto-approves the presence check (= mock Windows Hello).
- *   - The deployed SAML login UI (hx-dev-eks-api.hawcx.com/login) is rerouted
+ *   - The deployed SAML login UI (dev-demo-api.hawcx.com/login) is rerouted
  *     to the local hosted-login; /v1/* still hits the deployed backend.
  *
  * Prereqs (started outside the test):
  *   - SPA            : http://localhost:5173            (hawcx-saml-demo)
- *   - hosted login   : http://localhost:5174/login/     (VITE_SAML_CONFIG_ID=MDcFr38…, VITE_SAML_API_BASE=…/v1)
+ *   - hosted login   : http://localhost:5174/login/     (VITE_SAML_CONFIG_ID=8qaQNSoJ…, VITE_SAML_API_BASE=…/v1)
  *   - mock agent     : https://127.0.0.1:4443           (mock-agent.mjs)
  *   - Entra Security Defaults OFF on tenant a22822c0.
  */
@@ -24,7 +24,7 @@ test.use({ ignoreHTTPSErrors: true }); // accept the mock agent's self-signed 12
 
 const SPA_URL = "http://localhost:5173";
 const HOSTED_LOGIN_LOCAL = "http://localhost:5174/login/";
-const SAML_LOGIN_HOST = "hx-dev-eks-api.hawcx.com"; // deployed SAML_LOGIN_UI_URL host
+const SAML_LOGIN_HOST = "dev-demo-api.hawcx.com"; // deployed SAML_LOGIN_UI_URL host
 const TEST_EMAIL = "user1@hawcxpilot.hawcx.com";
 const OTP = "123456";
 const EXPECTED_ISS =
@@ -52,7 +52,7 @@ test("SAML via hx_hosted_login + mock Windows Hello → Entra id_token", async (
       return route.continue();
     }
 
-    if (u.hostname === "hx-dev-eks-api.hawcx.com" && u.pathname === "/v1/saml/sso") {
+    if (u.hostname === "dev-demo-api.hawcx.com" && u.pathname === "/v1/saml/sso") {
       const resp = await route.fetch({ maxRedirects: 0 });
       const loc = resp.headers()["location"];
       if (loc) {
@@ -67,7 +67,7 @@ test("SAML via hx_hosted_login + mock Windows Hello → Entra id_token", async (
     // Fallback: any direct hit on the login UI host/path → local.
     if (
       u.hostname.includes("hx-hosted-login") ||
-      (u.hostname === "hx-dev-eks-api.hawcx.com" && u.pathname === "/login")
+      (u.hostname === "dev-demo-api.hawcx.com" && u.pathname === "/login")
     ) {
       log(`reroute ${u.host}${u.pathname} → local`);
       return route.fulfill({ status: 302, headers: { location: `${HOSTED_LOGIN_LOCAL}${u.search}` } });

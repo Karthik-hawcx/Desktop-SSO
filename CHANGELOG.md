@@ -10,6 +10,9 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
+### Changed (mac-saml-e2e — retarget to dev-demo)
+- **SAML E2E retargeted from `hx-dev-eks` to `hx-dev-demo-eks`.** The SAML IdP setup moved to the dev-demo `saml-demo` tenant (`0b96b76b-fcab-4e11-acfd-559f459eb7cb`, config `8qaQNSoJmAUD915ewTDsNZJIuzqyxNLk`); the Entra federated domain `hawcxpilot.hawcx.com` now points at its SSO URL on `dev-demo-api.hawcx.com`. Updated `saml-signin.spec.ts` / `saml-mock-hello.spec.ts` host + tenant defaults, the playwright config comment, and the README identifier tables accordingly. Env knobs (`E2E_SAML_*`) are unchanged.
+
 ### Added (dev/test — macOS SAML E2E harness with mock Windows Hello)
 - **`mock-agent/mock-agent.mjs` (new).** A macOS/dev stand-in for the Windows-only agent's loopback surface: HTTPS on `127.0.0.1:4443` serving `/v1/health`, `/v1/presence_check` (auto-approves → **mock Windows Hello**), and `/v1/list_accounts`. The self-signed `127.0.0.1` cert auto-generates on first run (`*.pem` gitignored, never committed). Implements ONLY the presence surface — NOT the TPM/UAK crypto endpoints (`uak_create`/`uak_derive`/`setup_device_full`/…); the device ZKP still runs in the browser SDK's default IndexedDB path, which works on macOS. This lets the Hello-gated SAML login UX be exercised on a Mac without a Windows box or a TPM.
 - **`mac-saml-e2e/` (new).** Self-contained harness for the SP-initiated SAML SSO round-trip on macOS:
