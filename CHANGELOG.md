@@ -10,6 +10,14 @@ All notable changes to the Hawcx Desktop Agent are recorded here. Format follows
 
 ## [Unreleased]
 
+### Documentation (mac-saml-e2e)
+- **`RUN-DEV-DEMO.md` (new).** Exact steps to run the SAML sign-in E2E against
+  dev-demo, with every credential/parameter (saml-demo tenant, config id, Entra
+  tenant/app, federated user, fixed OTP) and the July 16–17 cross-repo
+  deployment context (hx_auth SAML env + immutable_id, tenant_config federation
+  endpoints, console Model-A SAML tab, hosted-login blocking Hello gate + CSP).
+  README points to it.
+
 ### Changed (mac-saml-e2e — retarget to dev-demo)
 - **SAML E2E retargeted from `hx-dev-eks` to `hx-dev-demo-eks`.** The SAML IdP setup moved to the dev-demo `saml-demo` tenant (`0b96b76b-fcab-4e11-acfd-559f459eb7cb`, config `8qaQNSoJmAUD915ewTDsNZJIuzqyxNLk`); the Entra federated domain `hawcxpilot.hawcx.com` now points at its SSO URL on `dev-demo-api.hawcx.com`. Updated `saml-signin.spec.ts` / `saml-mock-hello.spec.ts` host + tenant defaults, the playwright config comment, and the README identifier tables accordingly. Env knobs (`E2E_SAML_*`) are unchanged.
 

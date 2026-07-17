@@ -1,5 +1,8 @@
 # SAML SSO on macOS with a mock Windows Hello — E2E harness
 
+> **Dev-demo runbook:** exact run steps, all dev-demo credentials, and the
+> July 2026 cross-repo deployment context live in [RUN-DEV-DEMO.md](RUN-DEV-DEMO.md).
+
 This folder is a **self-contained harness to run the full "Sign in with Hawcx SAML"
 round-trip on a Mac**, where the Windows-only desktop agent's **Windows Hello** prompt
 is replaced by a **mock agent**. It lets us iterate on the SAML + desktop-agent UX
